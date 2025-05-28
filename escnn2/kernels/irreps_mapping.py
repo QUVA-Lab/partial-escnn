@@ -642,7 +642,8 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             size_j_basis = j_basis.size
 
             p_jj = p_jj.view(size_j_basis, size_j_cg, change_basis.shape[1])
-            c_jj = p_jj.permute(2, 0, 1)
+            # Allows .view() in favour of reshape in future calls
+            c_jj = p_jj.permute(2, 0, 1).contiguous()
 
             self.c[key] = c_jj
         return c_jj

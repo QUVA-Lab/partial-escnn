@@ -18,7 +18,10 @@ from typing import Union, Tuple, Dict, Iterable, List
 from collections import defaultdict
 from itertools import chain
 
+from torch.backends import opt_einsum
 import time
+
+import opt_einsum as ein
 
 __all__ = [
     "WignerEckartBasis",
@@ -26,6 +29,39 @@ __all__ = [
     "LearnableWignerEckartBasis",
     "LearnableRestictedWignerEckartBasis",
 ]
+
+torch._dynamo.config.cache_size_limit = 200
+
+
+def direct_sum(matrices):
+    """
+    Compute the direct sum of multiple matrices.
+
+    Args:
+        *matrices: Variable number of matrices (torch tensors).
+
+    Returns:
+        torch.Tensor: Resulting direct sum matrix.
+    """
+    # Compute the total number of rows and columns for the final block matrix
+    print(matrices[0])
+    total_rows = sum(m.size(0) for m in matrices)
+    total_cols = sum(m.size(1) for m in matrices)
+
+    # Initialize the result with zeros
+    result = torch.zeros(
+        (total_rows, total_cols), dtype=matrices[0].dtype, device=matrices[0].device
+    )
+
+    # Place each matrix along the diagonal
+    current_row, current_col = 0, 0
+    for m in matrices:
+        rows, cols = m.size()
+        result[current_row : current_row + rows, current_col : current_col + cols] = m
+        current_row += rows
+        current_col += cols
+
+    return result
 
 
 class LearnableWignerEckartBasis(IrrepBasis):
@@ -449,188 +485,408 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
         assert in_irrep.group == G
         assert out_irrep.group == G
         assert in_irrep.group == out_irrep.group
-
+        # J and l
         self.m = in_irrep.id
         self.n = out_irrep.id
 
-        # irreps of G in the decomposition of the tensor product of in_irrep and out_irrep
+        # irreps j' of G in the decomposition of the tensor product of in_irrep and out_irrep (CG^lJ)
         self._js_G = G._tensor_product_irreps(self.m, self.n)
 
-        _js = set()
-        _js_restriction = defaultdict(list)
+        j_star_s = set()
+        j_star_s_restriction = defaultdict(list)
 
-        # for each harmonic j' to consider
-        for _j in set(_j for _j, _ in basis.js):
-            if basis.multiplicity(_j) == 0:
+        # for each harmonic jˆ* to consider
+        for j_star in set(j_star for j_star, _ in basis.js):
+            if basis.multiplicity(j_star) == 0:
                 continue
 
-            # restrict the corresponding G' irrep j' to G
-            _j_G = _G.irrep(*_j).restrict(sg_id)
+            # restrict the corresponding G' irrep j to G
+            j_G = _G.irrep(*j_star).restrict(sg_id)
 
-            # for each G-irrep j in the tensor product decomposition of in_irrep and out_irrep
-            for j, _ in self._js_G:
-                # irrep-decomposition coefficients of j in j'
+            # for each G-irrep j' in the tensor product decomposition of in_irrep and out_irrep
+            for _j, _ in self._js_G:
+                # irrep-decomposition coefficients of j in j_star
                 id_coeff_l = []
                 p = 0
-                # for each G-irrep i in the restriction of j' to G
-                for i in _j_G.irreps:
-                    size = G.irrep(*i).size
+                # for each G-irrep j in the restriction of j_star to G
+                for j in j_G.irreps:
+                    size = G.irrep(*j).size
                     # if the restricted irrep contains one of the irreps in the tensor product
                     # if i == j:
-                    id_coeff_l.append(_j_G.change_of_basis_inv[p : p + size, :])
-                    id_coeff = _j_G.change_of_basis_inv[p : p + size, :][None, :]
+                    change_of_basis = j_G.change_of_basis_inv[p : p + size, :]
+                    id_coeff_l.append(change_of_basis)
+                    id_coeff = change_of_basis[None, :]
 
                     p += size
 
-                    # if the G irrep j appears in the restriction of the G'-irrep j',
-                    # store its irrep-decomposition coefficients
-                    # if len(id_coeff) > 0:
-                    # id_coeff = np.stack(id_coeff, axis=-1)
-                    _js.add(_j)
-                    _js_restriction[_j].append((i, id_coeff))
+                    # store j irrep-decomposition coefficients
+                    j_star_s.add(j_star)
+                    j_star_s_restriction[j_star].append((j, id_coeff))
 
-        _js = sorted(list(_js))
-
+        j_star_s = sorted(list(j_star_s))
         irrepmap = IrrepsMapFourierBLact._generator(self.layer_id, G, **mapping_kwargs)
 
         _cg = []
         _id_coeffs = []
         self._dim_harmonics = {}
-        self._js_restriction = {}
+        self._j_stars_restriction = {}
         dim = 0
 
-        for j_cg, _ in self._js_G:
+        for _j_cg, _ in self._js_G:
             _cg.append(
                 torch.tensor(
-                    G._clebsh_gordan_coeff(self.n, self.m, j_cg),
+                    G._clebsh_gordan_coeff(self.n, self.m, _j_cg),
                     dtype=torch.float32,
                 )
             )
+            # print(
+            #     _cg[-1].shape,
+            #     out_irrep.size,
+            #     in_irrep.size,
+            #     G.irrep(*G.get_irrep_id(_j_cg)).size,
+            # )
 
-        for _j in _js:
-            self._js_restriction[_j] = [
-                (j, id_coeff.shape[0]) for j, id_coeff in _js_restriction[_j]
+        for j_star in j_star_s:
+            self._j_stars_restriction[j_star] = [
+                (j, id_coeff.shape[0]) for j, id_coeff in j_star_s_restriction[j_star]
             ]
+            # print(j_star, self._j_stars_restriction[j_star])
             with torch.no_grad():
-                self._dim_harmonics[_j] = sum(
-                    irrepmap.dim(j_tilde, j) * _jJl * t
-                    for j, _jJl in self._js_G
-                    for j_tilde, t in self._js_restriction[_j]
+                self._dim_harmonics[j_star] = sum(
+                    irrepmap.dim(j, _j) * _jJl * t
+                    for _j, _jJl in self._js_G
+                    for j, t in self._j_stars_restriction[j_star]
                 )
-                dim += self._dim_harmonics[_j] * basis.multiplicity(_j)
+                dim += self._dim_harmonics[j_star] * basis.multiplicity(j_star)
 
         self._jJl = {}
-        for j, jJl in self._js_G:
-            self._jJl[j] = jJl
+        for _j, _jJl in self._js_G:
+            self._jJl[_j] = _jJl
 
+        # This sets j_star_s as self.js
         super(LearnableRestrictedWignerEckartBasis, self).__init__(
-            basis, in_irrep, out_irrep, dim, harmonics=_js
+            basis, in_irrep, out_irrep, dim, harmonics=j_star_s
         )
 
-        for _j in self.js:
+        for j_star in self.js:
             _id_coeffs.append(
                 [
                     torch.tensor(id_coeff, dtype=torch.float32)
-                    for _, id_coeff in _js_restriction[_j]
+                    for _, id_coeff in j_star_s_restriction[j_star]
                 ]
             )
 
         self._irrepmap = irrepmap
         self._empty_c = set()
         with torch.no_grad():
-            for j_basis in self.js:
-                for j_cg, _ in self._js_G:
-                    for j_restrict, _ in self._js_restriction[j_basis]:
+            for j_star in self.js:
+                for _j_cg, _ in self._js_G:
+                    for j, _ in self._j_stars_restriction[j_star]:
                         with torch.no_grad():
-                            c = self._irrepmap(j_restrict, j_cg)
+                            c = self._irrepmap(j, _j_cg)
                             if not all(c.shape):
-                                self._empty_c.add((j_restrict, j_cg))
+                                self._empty_c.add((j, _j_cg))
 
         # SteerableFiltersBasis: a `G'`-steerable basis for scalar functions over the base space, for the larger
         # group `G' > G`
         self.basis = basis
 
-        for b, _j in enumerate(self.js):
-            # setattr(self, f"nr_restrictions_{b}", len(_clebsch_id_coeff[b]))
-            setattr(self, f"nr_restrictions_{b}", len(_js_restriction[_j]))
-            # self.register_buffer(f"coeff_{b}", _coeffs[_j])
-            for i in range(len(_js_restriction[_j])):
+        for b, j_star in enumerate(self.js):
+            # Setting nr_restrictions = [jjˆ*]
+            setattr(self, f"nr_restrictions_{b}", len(j_star_s_restriction[j_star]))
+            for _j in range(len(j_star_s_restriction[j_star])):
 
-                self.register_buffer(f"id_coeffs_{b}_{i}", _id_coeffs[b][i])
+                self.register_buffer(f"id_coeffs_{b}_{_j}", _id_coeffs[b][_j])
 
-        for b, (j, _) in enumerate(self._js_G):
+        for b, (_, _) in enumerate(self._js_G):
             self.register_buffer(f"clebsch_gordan_{b}", _cg[b])
 
+    @staticmethod
+    def _coeff(cg, irrepmaps, id_coeffs):
+        coeff = [
+            torch.einsum("nmsi,kji,tjy->kstnmy", cg, irrepmaps[t], id_coeffs[t])
+            for t in range(len(irrepmaps))
+        ]
+
+        coeff = torch.cat(coeff, dim=0)
+        return coeff
+
     def coeff(self, idx: int, idx_cg_j: int) -> torch.Tensor:
-        _j = self.js[idx]
+        opt_einsum.enabled = False
+        j_star = self.js[idx]
         _j_cg, _ = self._js_G[idx_cg_j]
-        Y_size = self.basis.group.irrep(*_j).size
-        # coeff_OLD = [
-        #     torch.einsum(
-        #         # 'nmsi,kji,jyt->nmksty',
-        #         "nmsi,kji,jyt->kstnmy",
-        #         getattr(self, f"clebsch_gordan_{idx}_{i}"),
-        #         self._c[f"equivariance layer {self.layer_id} restrict {(_j, i)}"],
-        #         # self._irrepmap(self._js_restriction[_j][i][0], _j_cg),
-        #         getattr(self, f"id_coeffs_{idx}_{i}"),
-        #     ).reshape((-1, self.out_irrep.size, self.in_irrep.size, Y_size))
-        #     for i in range(getattr(self, f"nr_restrictions_{idx}"))
-        # ]
+        cg = getattr(self, f"clebsch_gordan_{idx_cg_j}")
+        Y_size = self.basis.group.irrep(*j_star).size
         coeff = [
             torch.einsum(
                 # 'nmsi,kji,jyt->nmksty',
                 "nmsi,kji,tjy->kstnmy",
-                getattr(self, f"clebsch_gordan_{idx_cg_j}"),
-                # self._c[f"equivariance layer {self.layer_id} restrict {(_j, i)}"],
-                self._irrepmap(self._js_restriction[_j][i][0], _j_cg),
-                getattr(self, f"id_coeffs_{idx}_{i}"),
+                cg,
+                # c^jj'
+                self._irrepmap(self._j_stars_restriction[j_star][t][0], _j_cg),
+                getattr(self, f"id_coeffs_{idx}_{t}"),
             ).reshape((-1, self.out_irrep.size, self.in_irrep.size, Y_size))
-            for i in range(getattr(self, f"nr_restrictions_{idx}"))
+            for t in range(getattr(self, f"nr_restrictions_{idx}"))
         ]
-        # coeff_OLD = torch.cat(coeff_OLD, dim=0)
+
         coeff = torch.cat(coeff, dim=0)
+        opt_einsum.enabled = True
+
         return coeff.view(-1, *coeff.shape[-3:])
+
+    def _cache_cg_and_id_coeffs(self):
+        cgs, id_coeffs = [], []
+        indices = {}
+        start, start_2 = 0, 0
+        for b_star_basis, j_star_basis in enumerate(self.js):
+            for b_cg, (_j_cg, _jJl) in enumerate(self._js_G):
+                for t_ in range(getattr(self, f"nr_restrictions_{b_star_basis}")):
+                    j_restrict = self._j_stars_restriction[j_star_basis][t_][0]
+                    id_coeff = getattr(self, f"id_coeffs_{b_star_basis}_{t_}")
+                    irrep_dim = self._irrepmap.dim(j_restrict, _j_cg)
+                    if irrep_dim == 0:
+                        continue
+                    cg = getattr(self, f"clebsch_gordan_{b_cg}").permute(3, 0, 1, 2)
+                    for s_ in range(_jJl):
+                        key = (j_star_basis, _j_cg, t_, s_)
+                        i, n, m, s = cg.shape
+                        t, j, y = id_coeff.shape
+                        cgs.append(cg[:, :, :, s_].reshape(i, n * m))
+                        id_coeffs.append(
+                            torch.cat(
+                                [
+                                    id_coeff.permute(1, 0, 2).view(j, t * y)
+                                    for _ in range(irrep_dim)
+                                ]
+                            )
+                        )
+
+                        dim = irrep_dim * j
+                        dim2 = t * y
+
+                        end, end_2 = start + dim, start_2 + dim2
+                        indices[key] = ((start, end), (start_2, end_2))
+                        start, start_2 = end, end_2
+
+        cg_block = torch.cat(cgs)
+        id_coeffs_block = torch.block_diag(*id_coeffs)
+        self._cg_block, self._id_coeffs_block, self._coeff_indices = (
+            cg_block,
+            id_coeffs_block,
+            indices,
+        )
+
+    # def sample_harmonics(
+    #     self, points: Dict[Tuple, torch.Tensor], out: Dict[Tuple, torch.Tensor] = None
+    # ) -> Dict[Tuple, torch.Tensor]:
+    #     if out is None:
+    #         out = {
+    #             j_star: torch.zeros(
+    #                 (
+    #                     points[j_star].shape[0],
+    #                     self.dim_harmonic(j_star),
+    #                     self.shape[0],
+    #                     self.shape[1],
+    #                 ),
+    #                 device=points[j_star].device,
+    #                 dtype=points[j_star].dtype,
+    #             )
+    #             for j_star in self.js
+    #         }
+
+    #     for j_star in self.js:
+    #         if j_star in out:
+    #             assert out[j_star].shape == (
+    #                 points[j_star].shape[0],
+    #                 self.dim_harmonic(j_star),
+    #                 self.shape[0],
+    #                 self.shape[1],
+    #             )
+
+    #     points_cached = getattr(self, "points_cached", None)
+    #     if (
+    #         points_cached is None
+    #         or points_cached[self.js[0]].device != points[self.js[0]].device
+    #         or points_cached.keys() != points.keys()
+    #         or not all(torch.equal(points_cached[j], points[j]) for j in points_cached)
+    #     ):
+    #         self.points_cached = points
+    #         self._cache_cg_and_id_coeffs()
+    #     irrepmaps = []
+    #     indices = {}
+    #     start, start_2 = 0, 0
+
+    #     for b_star_basis, j_star_basis in enumerate(self.js):
+    #         # Ys = points[j_star_basis]
+    #         # # if j_star_basis not in out:
+    #         # #     continue
+    #         for b_cg, (_j_cg, _jJl) in enumerate(self._js_G):
+    #             for t_ in range(getattr(self, f"nr_restrictions_{b_star_basis}")):
+    #                 j_restrict = self._j_stars_restriction[j_star_basis][t_][0]
+    #                 # id_coeff = getattr(self, f"id_coeffs_{b_star_basis}_{t_}")
+    #                 if self._irrepmap.dim(j_restrict, _j_cg) == 0:
+    #                     continue
+    #                 irrepmap = self._irrepmap(j_restrict, _j_cg)
+    #                 for s_ in range(_jJl):
+    #                     # key = (j_star_basis, _j_cg, t_, s_)
+    #                     # i, n, m, s = cg.shape
+    #                     k, j, i = irrepmap.shape
+    #                     irrepmaps.append(irrepmap.view(k * j, i))
+
+    #     irrepmaps_block = torch.block_diag(*irrepmaps)  # .to_sparse()
+
+    #     # o=kj, p=nm, s=ty -> (nm)(ty)(kj)
+    #     opt_einsum.enabled = False
+    #     tmp2 = torch.einsum(
+    #         "oi,ip,os->pso", irrepmaps_block, self._cg_block, self._id_coeffs_block
+    #     )
+    #     opt_einsum.enabled = True
+
+    #     # intermediate = torch.sparse.mm(irrepmaps_block.to_sparse(), cg_block)
+
+    #     # tmp3 = torch.sparse.mm(id_coeffs_block.to_sparse(), intermediate)
+    #     # tmp3 = tmp3.to_dense().permute(1, 2, 0)
+    #     # print(tmp2)
+    #     # print(
+    #     #     cg_block.shape,
+    #     #     irrepmaps_block.shape,
+    #     #     tmp.shape,
+    #     #     tmp2.shape,
+    #     #     id_coeffs_block.shape,
+    #     # )
+
+    #     # print(irrepmaps_block.shape, cg_block.shape)
+    #     for b_star_basis, j_star_basis in enumerate(self.js):
+    #         # breakpoint()
+    #         if j_star_basis not in out:
+    #             continue
+    #         Y_size = self.basis.group.irrep(*j_star_basis).size
+    #         p = 0
+    #         Ys = points[j_star_basis]
+
+    #         for b_cg, (_j_cg, _jJl) in enumerate(self._js_G):
+    #             coeff = []
+    #             for t_ in range(getattr(self, f"nr_restrictions_{b_star_basis}")):
+    #                 j_restrict = self._j_stars_restriction[j_star_basis][t_][0]
+    #                 j = self.group.irrep(*j_restrict).size
+    #                 # id_coeff = getattr(self, f"id_coeffs_{b_star_basis}_{t_}")
+    #                 irrep_dim = self._irrepmap.dim(j_restrict, _j_cg)
+    #                 if irrep_dim == 0:
+    #                     continue
+    #                 # cg = getattr(self, f"clebsch_gordan_{b_cg}")  # .permute(3, 0, 1, 2)
+    #                 coeff2 = []
+
+    #                 for s_ in range(_jJl):
+    #                     # t, j, _ = id_coeff.shape
+    #                     key = (j_star_basis, _j_cg, t_, s_)
+    #                     (start, end), (start_2, end_2) = self._coeff_indices[key]
+    #                     thing = tmp2[:, start_2:end_2, start:end]
+    #                     # thing2 = tmp[start:end].reshape(k, j, n, m)
+    #                     # thing2 = torch.einsum("kjnm, tjy->ktnmy", thing2, id_coeff)
+    #                     # print(tmp2[:, :, start:end], start_2 - end_2)
+    #                     # print(thing)
+    #                     # nmtykj -> ktnmy
+    #                     thing = thing.view(
+    #                         self.out_irrep.size,
+    #                         self.in_irrep.size,
+    #                         -1,
+    #                         Y_size,
+    #                         irrep_dim,
+    #                         j,
+    #                     ).permute(4, 2, 0, 1, 3, 5)
+    #                     coeff2.append(thing)
+    #                 # sktnmy to kstnmy
+    #                 coeff2 = torch.stack(coeff2, dim=0).transpose(0, 1).sum(-1)
+    #                 coeff.append(coeff2)
+    #             if coeff:
+    #                 coeff = torch.cat(coeff, dim=0)
+    #                 coeff = coeff.view(-1, *coeff.shape[-3:])
+    #                 # coeff_old = self.coeff(b_star_basis, b_cg)
+    #                 # # print(coeff.shape, coeff_old.shape)
+    #                 # assert torch.allclose(coeff, coeff_old, atol=0.001)
+    #                 d = coeff.shape[0]
+    #                 # print(out[j_basis].shape)
+    #                 out[j_star_basis].view(
+    #                     (
+    #                         Ys.shape[0],
+    #                         self.dim_harmonic(j_star_basis) // Ys.shape[1],
+    #                         Ys.shape[1],
+    #                         self.out_irrep.size,
+    #                         self.in_irrep.size,
+    #                     )
+    #                 )[:, p : p + d, ...] += torch.einsum(
+    #                     "lmny,qiy->qlimn",
+    #                     coeff,
+    #                     Ys,
+    #                 )
+    #                 p += d
+
+    #     # for b_star_basis, j_star_basis in enumerate(self.js):
+    #     #     if j_star_basis not in out:
+    #     #         continue
+
+    #     #     p = 0
+    #     #     Ys = points[j_star_basis]
+    #     #     for b_cg, (_j_cg, _) in enumerate(self._js_G):
+    #     #         coeff = self.coeff(b_star_basis, b_cg)
+
+    #     #         d = coeff.shape[0]
+    #     #         # print(out[j_basis].shape)
+    #     #         out[j_star_basis].view(
+    #     #             (
+    #     #                 Ys.shape[0],
+    #     #                 self.dim_harmonic(j_star_basis) // Ys.shape[1],
+    #     #                 Ys.shape[1],
+    #     #                 self.out_irrep.size,
+    #     #                 self.in_irrep.size,
+    #     #             )
+    #     #         )[:, p : p + d, ...] += torch.einsum(
+    #     #             "lmno,qio->qlimn",
+    #     #             coeff,
+    #     #             Ys,
+    #     #         )
+    #     #         p += d
+    #     return out
 
     def sample_harmonics(
         self, points: Dict[Tuple, torch.Tensor], out: Dict[Tuple, torch.Tensor] = None
     ) -> Dict[Tuple, torch.Tensor]:
         if out is None:
             out = {
-                j: torch.zeros(
+                j_star: torch.zeros(
                     (
-                        points[j].shape[0],
-                        self.dim_harmonic(j),
+                        points[j_star].shape[0],
+                        self.dim_harmonic(j_star),
                         self.shape[0],
                         self.shape[1],
                     ),
-                    device=points[j].device,
-                    dtype=points[j].dtype,
+                    device=points[j_star].device,
+                    dtype=points[j_star].dtype,
                 )
-                for j in self.js
+                for j_star in self.js
             }
 
-        for j in self.js:
-            if j in out:
-                assert out[j].shape == (
-                    points[j].shape[0],
-                    self.dim_harmonic(j),
+        for j_star in self.js:
+            if j_star in out:
+                assert out[j_star].shape == (
+                    points[j_star].shape[0],
+                    self.dim_harmonic(j_star),
                     self.shape[0],
                     self.shape[1],
                 )
-        for b_basis, j_basis in enumerate(self.js):
-            if j_basis not in out:
+        for b_star_basis, j_star_basis in enumerate(self.js):
+            if j_star_basis not in out:
                 continue
             p = 0
-            for b_cg, (j_cg, _) in enumerate(self._js_G):
-                coeff = self.coeff(b_basis, b_cg)
-
-                Ys = points[j_basis]
+            Ys = points[j_star_basis]
+            for b_cg, (_j_cg, _) in enumerate(self._js_G):
+                coeff = self.coeff(b_star_basis, b_cg)
                 d = coeff.shape[0]
                 # print(out[j_basis].shape)
-                out[j_basis].view(
+                out[j_star_basis].view(
                     (
                         Ys.shape[0],
-                        self.dim_harmonic(j_basis) // Ys.shape[1],
+                        self.dim_harmonic(j_star_basis) // Ys.shape[1],
                         Ys.shape[1],
                         self.out_irrep.size,
                         self.in_irrep.size,
@@ -649,29 +905,30 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
         else:
             return 0
 
-    def attrs_j_iter(self, _j: Tuple) -> Iterable:
-        if self.dim_harmonic(_j) == 0:
+    def attrs_j_iter(self, j_star: Tuple) -> Iterable:
+        if self.dim_harmonic(j_star) == 0:
             return
 
-        idx = self._start_index[_j]
+        idx = self._start_index[j_star]
 
-        steerable_basis_j_attr = list(self.basis.steerable_attrs_j_iter(_j))
+        steerable_basis_j_attr = list(self.basis.steerable_attrs_j_iter(j_star))
 
         j_attr = {
-            "irrep:" + k: v for k, v in self.basis.group.irrep(*_j).attributes.items()
+            "irrep:" + k: v
+            for k, v in self.basis.group.irrep(*j_star).attributes.items()
         }
 
         count = 0
-        for j_tilde, _jj in self._js_restriction[_j]:
+        for j, _jj in self._j_stars_restriction[j_star]:
             for _j_cg, _ in self._js_G:
-                for k in range(self._irrepmap.dim(j_tilde, _j_cg)):
+                for k in range(self._irrepmap.dim(j, _j_cg)):
                     for s in range(self._jJl[_j_cg]):
                         for t in range(_jj):
                             for i, attr_i in enumerate(steerable_basis_j_attr):
                                 attr = j_attr.copy()
                                 attr.update(**attr_i)
                                 attr["idx"] = idx
-                                attr["j"] = _j
+                                attr["j"] = j_star
                                 attr["_j"] = _jj
                                 attr["i"] = i
                                 attr["t"] = t
@@ -679,9 +936,9 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
                                 attr["k"] = k
 
                                 assert idx < self.dim
-                                assert count < self.dim_harmonic(_j), (
+                                assert count < self.dim_harmonic(j_star), (
                                     count,
-                                    self.dim_harmonic(_j),
+                                    self.dim_harmonic(j_star),
                                 )
 
                                 idx += 1
@@ -689,20 +946,20 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
 
                                 yield attr
 
-        assert count == self.dim_harmonic(_j), (count, self.dim_harmonic(_j))
+        assert count == self.dim_harmonic(j_star), (count, self.dim_harmonic(j_star))
 
-    def attrs_j(self, j: Tuple, idx) -> Dict:
-        assert 0 <= idx < self.dim_harmonic(j)
+    def attrs_j(self, j_star: Tuple, idx) -> Dict:
+        assert 0 <= idx < self.dim_harmonic(j_star)
 
-        full_idx = self._start_index[j] + idx
+        full_idx = self._start_index[j_star] + idx
 
-        dim = self.basis.multiplicity(j)
+        dim = self.basis.multiplicity(j_star)
 
-        for _j, _jj in self._js_restriction[j]:
-            _jJl = self.group._clebsh_gordan_coeff(self.n, self.m, _j).shape[2]
+        for j, j_starj in self._j_stars_restriction[j_star]:
+            _jJl = self.group._clebsh_gordan_coeff(self.n, self.m, j).shape[2]
             K = 1  # self.group.irrep(*_j).sum_of_squares_constituents
 
-            d = _jj * _jJl * K * dim
+            d = j_starj * _jJl * K * dim
 
             if idx >= d:
                 idx -= d
@@ -710,37 +967,38 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
                 break
 
         i = idx % dim
-        attr_i = self.basis.steerable_attrs_j(j, i)
+        attr_i = self.basis.steerable_attrs_j(j_star, i)
 
         attr = {
-            "irrep:" + k: v for k, v in self.basis.group.irrep(*j).attributes.items()
+            "irrep:" + k: v
+            for k, v in self.basis.group.irrep(*j_star).attributes.items()
         }
         attr.update(**attr_i)
         attr["idx"] = full_idx
-        attr["j"] = j
-        attr["_j"] = _j
+        attr["j"] = j_star
+        attr["_j"] = j
         attr["i"] = i
-        attr["t"] = (idx // dim) % _jj
-        attr["s"] = (idx // (dim * _jj)) % _jJl
-        attr["k"] = idx // (dim * _jj * _jJl)
+        attr["t"] = (idx // dim) % j_starj
+        attr["s"] = (idx // (dim * j_starj)) % _jJl
+        attr["k"] = idx // (dim * j_starj * _jJl)
         return attr
 
     def __getitem__(self, idx):
         assert 0 <= idx < self.dim
 
         i = idx
-        for j in self.js:
-            dim = self.dim_harmonic(j)
+        for j_star in self.js:
+            dim = self.dim_harmonic(j_star)
             if i < dim:
                 break
             else:
                 i -= dim
 
-        return self.attrs_j(j, i)
+        return self.attrs_j(j_star, i)
 
     def __iter__(self) -> Iterable:
-        for j in self.js:
-            for attr in self.attrs_j_iter(j):
+        for j_star in self.js:
+            for attr in self.attrs_j_iter(j_star):
                 yield attr
         # return chain(self.attrs_j_iter(j) for j in self.js)
 
@@ -759,8 +1017,8 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
         elif len(self.js) != len(other.js):
             return False
         else:
-            for b, (j, i) in enumerate(zip(self.js, other.js)):
-                if j != i or not torch.allclose(self.coeff(b), other.coeff(b)):
+            for b, (j_star, i) in enumerate(zip(self.js, other.js)):
+                if j_star != i or not torch.allclose(self.coeff(b), other.coeff(b)):
                     return False
             return True
 

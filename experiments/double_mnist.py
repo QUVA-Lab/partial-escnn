@@ -172,6 +172,8 @@ def create_network(config):
                 nn.GatedNonLinearityUniform if not config.fourier else nn.FourierELU
             ),
             invariant=config.invariant,
+            implicit=config.implicit,
+            implicit_layers=config.implicit_layers,
         ).to(DEVICE)
 
 
@@ -603,6 +605,8 @@ def create_config(args, iteration):
         basic_wd=args.basic_wd,
         fourier=args.Fourier,
         invariant=args.invariant,
+        implicit=args.implicit,
+        implicit_layers=args.implicit_layers,
     )
     return config
 
@@ -821,6 +825,15 @@ if __name__ == "__main__":
     parser.add_argument("--Fourier", action="store_true")
 
     parser.add_argument("--invariant", action="store_false")
+
+    parser.add_argument("--implicit", action="store_true")
+
+    parser.add_argument(
+        "--implicit_layers",
+        type=int,
+        default=1,
+        help="number of layers for implicit MLP",
+    )
 
     args = parser.parse_args()
     for iteration in args.iterations:

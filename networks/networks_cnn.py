@@ -12,6 +12,7 @@ parent_dir = os.path.dirname(script_dir)
 sys.path.append(parent_dir)
 from escnn2.r2convolution import R2Conv
 from escnn2.r3convolution import R3Conv
+from escnn2.implicit_kernels.implicitconv import ImplicitConv
 from escnn2 import gspaces
 import torch
 from functools import partial
@@ -40,6 +41,8 @@ class SteerableCNN(nn.EquivariantModule):
         L_in=2,
         L_out=None,
         invariant=True,
+        implicit=False,
+        implicit_layers=1,
     ):
         super(SteerableCNN, self).__init__()
 
@@ -66,9 +69,10 @@ class SteerableCNN(nn.EquivariantModule):
 
         if N:
             self.L = min(4, max(N // 2, 1) if N != -1 else torch.inf)
-            print(self.L)
             if f:
-                self.act_r2 = gspaces.flipRot2dOnR2(N=N, maximum_frequency=4 * self.L)
+                self.act_r2 = gspaces.flipRot2dOnR2(
+                    N=N, maximum_frequency=4 * self.L * (int(implicit) + 1)
+                )
                 self.restrict_id = (None, 1)
                 self._group_name = "O2" if N == -1 else f"D{N}"
             else:
@@ -86,6 +90,20 @@ class SteerableCNN(nn.EquivariantModule):
                 self.act_r2 = gspaces.trivialOnR2()
                 self.restrict_id = 1
                 self._group_name = "C1"
+
+        if implicit:
+            self.conv_fn = partial(
+                ImplicitConv,
+                # normalise_basis=normalise_basis
+                n_layers=implicit_layers,
+                L=self._L_in,
+                kernel_attr_type=None,
+                n_channels=8,
+            )
+        else:
+            self.conv_fn = partial(
+                R2Conv, normalise_basis=normalise_basis, L=self._L_in, L_out=self._L_out
+            )
 
         self._f = f
 
@@ -112,6 +130,8 @@ class SteerableCNN(nn.EquivariantModule):
         self.dropout = dropout
 
         self.invariant = invariant
+
+        self.implicit = implicit
 
         self._init_layers(splits)
 
@@ -148,16 +168,13 @@ class SteerableCNN(nn.EquivariantModule):
                 self._c_fac[channel], min(2, self.L)
             )
             block_1 = nn.SequentialModule(
-                R2Conv(
+                self.conv_fn(
                     self.in_type,
                     out_type,
                     kernel_size=7,
                     padding=2,
                     learnable_eq=self.learn_eq,
-                    normalise_basis=self.normalise_basis,
                     layer_id=id_generator(0, channel),
-                    L=self._L_in,
-                    L_out=self._L_out,
                 ),
                 nn.FieldDropout(out_type, 0.05 * dropout),
                 nn.IIDBatchNorm2d(out_type),
@@ -169,16 +186,13 @@ class SteerableCNN(nn.EquivariantModule):
                 self._c_fac[channel] * 2, min(3, self.L)
             )
             block_2 = nn.SequentialModule(
-                R2Conv(
+                self.conv_fn(
                     block_1.out_type,
                     out_type,
                     kernel_size=5,
                     padding=2,
                     learnable_eq=self.learn_eq,
-                    normalise_basis=self.normalise_basis,
                     layer_id=id_generator(1, channel),
-                    L=self._L_in,
-                    L_out=self._L_out,
                 ),
                 nn.FieldDropout(out_type, 0.05 * dropout),
                 nn.IIDBatchNorm2d(out_type),
@@ -195,17 +209,14 @@ class SteerableCNN(nn.EquivariantModule):
                 self._c_fac[channel] * 4
             )
             block_3 = nn.SequentialModule(
-                R2Conv(
+                self.conv_fn(
                     block_2.out_type,
                     out_type,
                     kernel_size=3,
                     stride=2,
                     padding=padding_3,
                     learnable_eq=self.learn_eq,
-                    normalise_basis=self.normalise_basis,
                     layer_id=id_generator(2, channel),
-                    L=self._L_in,
-                    L_out=self._L_out,
                 ),
                 nn.FieldDropout(out_type, 0.1 * dropout),
                 nn.IIDBatchNorm2d(out_type),
@@ -221,17 +232,14 @@ class SteerableCNN(nn.EquivariantModule):
             activation_4, out_type = self._activation_and_out_type(
                 self._c_fac[channel] * 6
             )
-            conv_4 = R2Conv(
+            conv_4 = self.conv_fn(
                 block_3.out_type,
                 out_type,
                 kernel_size=3,
                 stride=2,
                 padding=padding_4,
                 learnable_eq=self.learn_eq,
-                normalise_basis=self.normalise_basis,
                 layer_id=id_generator(3, channel),
-                L=self._L_in,
-                L_out=self._L_out,
             )
 
             block_4 = nn.SequentialModule(
@@ -253,17 +261,14 @@ class SteerableCNN(nn.EquivariantModule):
             activation_5, out_type = self._activation_and_out_type(
                 self._c_fac[channel] * 6, min(2, self.L)
             )
-            conv_5 = R2Conv(
+            conv_5 = self.conv_fn(
                 block_5_in,
                 out_type,
                 kernel_size=3,
                 stride=1,
                 padding=1,
                 learnable_eq=self.learn_eq,
-                normalise_basis=self.normalise_basis,
                 layer_id=id_generator(4, channel),
-                L=self._L_in,
-                L_out=self._L_out,
             )
 
             block_5 = nn.SequentialModule(
@@ -306,16 +311,13 @@ class SteerableCNN(nn.EquivariantModule):
                 )
 
             block_6 = nn.SequentialModule(
-                R2Conv(
+                self.conv_fn(
                     block_5.out_type,
                     out_type,
                     kernel_size=1,
-                    bias=False,
+                    # bias=False,
                     learnable_eq=self.learn_eq,
-                    normalise_basis=self.normalise_basis,
                     layer_id=id_generator(5, channel),
-                    L=self._L_in,
-                    L_out=self._L_out,
                 )
             )
 
@@ -361,6 +363,12 @@ class SteerableCNN(nn.EquivariantModule):
     def forward(self, x):
         x = self.in_type(x)
         outs = [layers(x).tensor for layers in self.layers_eq]
+        # for layers in self.layers_eq:
+        #     for layer in layers:
+        #         print(layer)
+        #         print("next")
+        #         x = layer(x)
+
         x = torch.cat(outs, axis=1)
         x = self.full_net(x.reshape(x.shape[0], -1))
 
@@ -463,6 +471,8 @@ class SteerableCNN(nn.EquivariantModule):
         L_in=2,
         L_out=4,
         invariant=True,
+        implicit=True,
+        implicit_layers=1,
     ):
         try:
             if group == "SO2":
@@ -503,6 +513,8 @@ class SteerableCNN(nn.EquivariantModule):
             L_in=L_in,
             L_out=L_out,
             invariant=invariant,
+            implicit=implicit,
+            implicit_layers=implicit_layers,
         )
 
     @staticmethod
@@ -2541,7 +2553,6 @@ class SteerableRPP3DResnet(torch.nn.Module):
                     out_type,
                     kernel_size=7,
                     padding=2,
-                    basisexpansion=self.basisexpansion,
                 ),
                 activation_2,
             )
@@ -3037,7 +3048,7 @@ if __name__ == "__main__":
     # network = CNN3DResnet(10, 1, "single")
     # thing = torch.randn(10, 1, 28, 28, 28)
 
-    network = SteerableRPP3DResnet()
+    network = SteerableCNN(learn_eq=True, implicit=True)
 
-    thing = torch.randn(10, 1, 28, 28, 28)
+    thing = torch.randn(10, 1, 28, 28)
     network(thing)
