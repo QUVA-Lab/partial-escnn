@@ -47,8 +47,8 @@ for act_o2 in [gspaces.rot2dOnR2(), gspaces.flipRot2dOnR2()][:1]:
         outs = conv(input_t).tensor
         # print("FORWARD END")
         loss = (outs).mean()
-        # loss.backward()
-        # optimizer.step()
+        loss.backward()
+        optimizer.step()
 
     print(time.time() - start)
 # conv.check_equivariance()

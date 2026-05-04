@@ -15,6 +15,7 @@ torch.set_float32_matmul_precision("high")
 if __name__ == "__main__":
 
     act_so2 = gspaces.rot2dOnR2(N=-1)
+    act_so2 = gspaces.flipRot2dOnR2(N=-1)
     # in_type_test = nn.FieldType(act_so2, [act_so2.fibergroup.standard_representation()])
     # out_type_test = nn.FieldType(act_so2, [act_so2.trivial_repr])
 

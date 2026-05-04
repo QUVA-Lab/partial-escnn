@@ -215,66 +215,37 @@ class LearnableWignerEckartBasis(IrrepBasis):
                     self.shape[0],
                     self.shape[1],
                 )
+
         for b_basis, j_basis in enumerate(self.js):
             if j_basis not in out:
                 continue
 
-            Ys = points[j_basis]
-            out_j_basis = out[j_basis].view(
-                (
-                    Ys.shape[0],
-                    # len(
-                    #     self._js_cg
-                    # ),  # self.group.irrep(*j).sum_of_squares_constituents,
-                    # jJl,
-                    # self.dim_harmonic(j_basis) // self.basis.multiplicity(j_basis),
-                    self.dim_harmonic(j_basis) // Ys.shape[1],
-                    Ys.shape[1],
-                    self.out_irrep.size,
-                    self.in_irrep.size,
-                )
-            )
-
-            p = 0
+            # Collect all coeff tensors for this j_basis and concatenate them,
+            # then do a single fused einsum instead of N_cg separate ones.
+            # This reduces CUDA kernel launches from N_js*N_cg to N_js.
+            parts = []
             for b_cg, (j_cg, _) in enumerate(self._js_cg):
                 if (j_basis, j_cg) in self._empty_c:
                     continue
                 coeff = self.coeff(b_basis, b_cg)
                 k, s, m, n, o = coeff.shape
+                parts.append(coeff.view(k * s, m, n, o))
 
-                Ys = points[j_basis]
+            if not parts:
+                continue
 
-                d = np.prod(coeff.shape[:2])
-                out_j_basis[:, p : p + d, ...] += torch.einsum(
-                    # 'Nnksm,miS->NnksiS',
-                    # "kspnm,qim->qksipn",
-                    "lmno,qio->qlimn",
-                    coeff.view(k * s, m, n, o),
-                    Ys,
+            coeff_all = torch.cat(parts, dim=0)
+            Ys = points[j_basis]
+            out[j_basis].view(
+                (
+                    Ys.shape[0],
+                    self.dim_harmonic(j_basis) // Ys.shape[1],
+                    Ys.shape[1],
+                    self.out_irrep.size,
+                    self.in_irrep.size,
                 )
-                # out[j_basis].view(
-                #     (
-                #         Ys.shape[0],
-                #         # len(
-                #         #     self._js_cg
-                #         # ),  # self.group.irrep(*j).sum_of_squares_constituents,
-                #         # jJl,
-                #         # self.dim_harmonic(j_basis) // self.basis.multiplicity(j_basis),
-                #         self.dim_harmonic(j_basis) // Ys.shape[1],
-                #         Ys.shape[1],
-                #         self.out_irrep.size,
-                #         self.in_irrep.size,
-                #     )
-                # )[:, p : p + d, ...] += torch.einsum(
-                #     # 'Nnksm,miS->NnksiS',
-                #     # "kspnm,qim->qksipn",
-                #     "lmno,qio->qlimn",
-                #     coeff.view(k * s, m, n, o),
-                #     Ys,
-                # )
-                p += d
+            )[:] += torch.einsum("lmno,qio->qlimn", coeff_all, Ys)
 
-            out[j_basis] = out_j_basis
         return out
 
     def dim_harmonic(self, j: Tuple) -> int:
@@ -874,29 +845,35 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
                     self.shape[0],
                     self.shape[1],
                 )
+
         for b_star_basis, j_star_basis in enumerate(self.js):
             if j_star_basis not in out:
                 continue
-            p = 0
-            Ys = points[j_star_basis]
-            for b_cg, (_j_cg, _) in enumerate(self._js_G):
+
+            # Collect all coeff tensors for this j_star_basis and concatenate them,
+            # then do a single fused einsum instead of N_js_G separate ones.
+            # This reduces CUDA kernel launches from N_js*N_js_G to N_js.
+            parts = []
+            for b_cg in range(len(self._js_G)):
                 coeff = self.coeff(b_star_basis, b_cg)
-                d = coeff.shape[0]
-                # print(out[j_basis].shape)
-                out[j_star_basis].view(
-                    (
-                        Ys.shape[0],
-                        self.dim_harmonic(j_star_basis) // Ys.shape[1],
-                        Ys.shape[1],
-                        self.out_irrep.size,
-                        self.in_irrep.size,
-                    )
-                )[:, p : p + d, ...] += torch.einsum(
-                    "lmno,qio->qlimn",
-                    coeff,
-                    Ys,
+                if coeff.numel() > 0:
+                    parts.append(coeff)
+
+            if not parts:
+                continue
+
+            coeff_all = torch.cat(parts, dim=0)
+            Ys = points[j_star_basis]
+            out[j_star_basis].view(
+                (
+                    Ys.shape[0],
+                    self.dim_harmonic(j_star_basis) // Ys.shape[1],
+                    Ys.shape[1],
+                    self.out_irrep.size,
+                    self.in_irrep.size,
                 )
-                p += d
+            )[:] += torch.einsum("lmno,qio->qlimn", coeff_all, Ys)
+
         return out
 
     def dim_harmonic(self, j: Tuple) -> int:
