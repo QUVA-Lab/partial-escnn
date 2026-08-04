@@ -30,10 +30,11 @@ for act_o2 in [gspaces.rot2dOnR2(), gspaces.flipRot2dOnR2()][:1]:
         input_t = in_type_o2(torch.randn(1, in_type_o2.size, 27, 27, device="cuda"))
         optimizer.zero_grad()
         # print("FORWARD")
+        torch.compiler.cudagraph_mark_step_begin()
         outs = conv(input_t).tensor
         # print("FORWARD END")
         loss = (outs).mean()
-        loss.backward()
+        # loss.backward()
         optimizer.step()
 
 
@@ -44,10 +45,11 @@ for act_o2 in [gspaces.rot2dOnR2(), gspaces.flipRot2dOnR2()][:1]:
         
         optimizer.zero_grad()
         # print("FORWARD")
+        torch.compiler.cudagraph_mark_step_begin()
         outs = conv(input_t).tensor
         # print("FORWARD END")
         loss = (outs).mean()
-        loss.backward()
+        # loss.backward()
         optimizer.step()
 
     print(time.time() - start)

@@ -99,7 +99,7 @@ if __name__ == "__main__":
         labels = torch.randint(0, 48, (BATCH_SIZE,), device="cuda")
         if i >= (WAIT + WARMUP + ACTIVE) * REPEAT:
             break
-
+        torch.compiler.cudagraph_mark_step_begin()
         pred = model(data).tensor.view(BATCH_SIZE, -1, 48)
         pred = torch.mean(pred, dim=1)
         # print(pred.shape)
