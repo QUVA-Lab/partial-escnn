@@ -44,27 +44,12 @@ if __name__ == "__main__":
         in_type_so2,
         out_type_so2,
         kernel_size=3,
-        learnable_eq=True,
+        learnable_eq=False,
         stride=1,
         padding=1,
         bias=False,
         L=4,
     ).cuda()
-    # model = ImplicitConv(
-    #     in_type_so2,
-    #     out_type_so2,
-    #     kernel_size=3,
-    #     kernel_attr_type=None,
-    #     n_layers=1,
-    #     n_channels=8,
-    #     learnable_eq=True,
-    #     stride=1,
-    #     padding=1,
-    #     # bias=False,
-    #     L=4,
-    # ).cuda()
-    # print(model2)
-    # exit()
 
     print(model)
     WAIT, WARMUP, ACTIVE, REPEAT = 10, 10, 3, 1
