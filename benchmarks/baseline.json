@@ -1,0 +1,13 @@
+[
+  {
+    "config": "o2_profile",
+    "learnable": false,
+    "n_params": 29184,
+    "basis_dim": 29184,
+    "train_ms": 0.8306637522764504
+  },
+  {
+    "config": "o2_profile",
+    "learnable": true,
+    "n_params": 319506,
+    "basis_dim": 

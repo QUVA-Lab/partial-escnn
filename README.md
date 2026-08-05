@@ -5,6 +5,9 @@ This paper presents a novel approach to create Steerable CNNs with layer-wise le
 
 The implementations in this repository are based on the [*escnn*](https://github.com/escnn/escnn) library, which is a PyTorch library to create steerable CNNs.
 
+# GPU performance
+Because the degree of equivariance is learnable, the steerable basis must be rebuilt after every parameter update. See [`benchmarks/README.md`](benchmarks/README.md) for the profiling analysis of that path, the optimisations applied to it (~20x faster training iterations for the 2D networks), the correctness tests, and the open items.
+
 # Requirements
 ```
 Python >= 3.10

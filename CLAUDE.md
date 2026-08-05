@@ -1,0 +1,146 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this project is
+
+Research implementation of **"A Probabilistic Approach to Learning the Degree of Equivariance in Steerable CNNs"** (ICML 2024, [arXiv:2406.03946](https://arxiv.org/abs/2406.03946), Veefkind & Cesa). It extends [escnn](https://github.com/QUVA-Lab/escnn) so that the *degree* of $(\mathbb{R}^n,+)\rtimes H$ equivariance ($H \le O(n)$) becomes a **learnable, layer-wise** quantity rather than a hard architectural constraint.
+
+The core idea: escnn solves the kernel constraint by averaging over the group with the uniform (Haar) measure $\mu(h)=1$. Here that measure is replaced by a learnable likelihood $\lambda(h)$ over the group, parameterised by its **Fourier coefficients**. A uniform $\lambda$ recovers exact equivariance; a peaked $\lambda$ relaxes it. Because $\lambda$ lives in Fourier space, its coefficients slot directly into the Wigner-Eckart solution as the irrep-to-irrep mapping matrices $c^{jj'}$ — the kernel basis stays analytically derived, only the mapping between irreps becomes parameterised.
+
+`escnn2/` is a **partial fork**: it shadows a handful of escnn modules (gspaces, kernel solvers, basis expansion, conv layers) and imports everything else from the installed `escnn` package. It is not a standalone library.
+
+## Environment & commands
+
+There is no `setup.py`/`pyproject.toml` — the repo is run in place against a pre-built venv:
+
+```bash
+VENV=/home/larsve/projects/thesis_venv/bin/python   # Python 3.12, torch 2.5.1+cu124, escnn 1.0.11
+```
+
+**`escnn2` and `escnn2/kernels` have no `__init__.py`** (implicit namespace packages). Always import by full module path — `from escnn2.r2convolution import R2Conv`, `from escnn2.kernels.irreps_mapping import IrrepsMapFourierBLact`. Only `escnn2/gspaces/` has an `__init__.py` and re-exports (`rot2dOnR2`, `flipRot2dOnR2`, `rot3dOnR3`, …).
+
+**Experiment/plot scripts must be run from their own directory** — they rely on `sys.path.append("..")` to find `escnn2/`, `networks/`, `data/`, and the sibling `util.py`:
+
+```bash
+cd experiments
+$VENV double_mnist.py --learn_eq -g SO2 -L 4 -L_out 4 -kl 3 -align 5 -m disabled
+$VENV medical_mnist2d.py --learn_eq -g O2 -m disabled
+$VENV angle_mnist.py ...     # single-rotation-angle MNIST
+$VENV vector_mlp.py ...      # MLP (Linear layer) experiments
+```
+
+All training scripts log to **wandb**; pass `-m disabled` (`--mode_wandb`) for local runs, `offline` on compute nodes without network. `run_experiments.py` / `double_mnist_script.py` just shell out to these scripts line-by-line from `hparams*.txt` sweep files (**not checked in** — you must create them).
+
+**There is no pytest suite.** The `*test*.py` files under `experiments/` are ad-hoc scripts:
+
+```bash
+cd experiments
+$VENV 2dtest.py      # R2Conv(learnable_eq=True) smoke test + fwd/bwd timing loop
+$VENV 3dtest.py      # same for R3Conv
+$VENV cnn_test.py    # SteerableCNN + KL loss wiring
+$VENV mlp_test.py    # Linear / MLP path
+$VENV cnn_profile.py # torch.profiler → tensorboard trace (path hardcoded to /home/larsve/log/)
+```
+
+Correctness of a change is checked with **equivariance error**, not unit tests:
+- `module.check_equivariance()` on any escnn `EquivariantModule` (conv layers, and `FTSoftmaxNormalisation` which has its own tolerant implementation).
+- `experiments/plot_r3_eq_error.py` and `experiments/util.py::log_equivariance_error` sweep group elements and plot the error curve.
+
+Note that partially-equivariant layers are **only approximately equivariant by design** — an exactly-zero equivariance error only holds when $\lambda$ is uniform (i.e. at initialisation). Judge changes by comparing against a reference run, not against zero.
+
+`retrieve_results/` and `plots/` are post-hoc analysis: they pull finished runs from the wandb API (`lveefkind/<project>`) and render the paper figures. They need wandb credentials and won't run offline.
+
+## Architecture: how learnability threads through the stack
+
+The learnable machinery is switched on by a single flag that propagates down five layers. Follow it in this order when tracing a bug:
+
+```
+R2Conv/R3Conv/Linear(learnable_eq=True, layer_id=…, L=…, L_out=…)   escnn2/{r2,r3}convolution.py, linear.py
+  └─ _RdConv.__init__  → BlocksBasisSampler (instead of escnn's BlocksBasisExpansion)   escnn2/rd_convolution.py
+       └─ GSpace._basis_generator(learnable=True, layer_id, **mapping_kwargs)   escnn2/gspaces/{r2,r3}.py
+            └─ kernels_*_act_R{2,3}  → Learnable[Restricted]WignerEckartBasis   escnn2/kernels/{r2,r3}.py
+                 └─ IrrepsMapFourierBLact  → c^{jj'} matrices   escnn2/kernels/irreps_mapping.py
+                      └─ FTSoftmaxNormalisation  → normalises λ̂   escnn2/kernels/fouriernonliniearity.py
+```
+
+`mapping_kwargs` is an untyped `**kwargs` passthrough the whole way down; `L` and `L_out` ride along inside it. A typo in a kwarg name surfaces as a confusing `TypeError` deep in `kernels_*_act_R2`, not at the conv constructor.
+
+### The three files that matter most
+
+**`escnn2/kernels/fouriernonliniearity.py`** — makes $\lambda$ a genuine probability distribution.
+`FTSoftmaxNormalisation` takes the raw (unnormalised) Fourier coefficients, does an inverse Fourier transform onto a finite grid over the group (matrix `A`), applies a softmax in the group domain, and transforms back (least-squares pseudo-inverse `Ainv`). Two by-products are stashed on the module for the loss terms: `self.z` (log partition function) and `self.identity_val` (deviation of $\lambda(e)$ from the max, used by the alignment loss). `out_irreps`/`L_out` lets the normalised output carry a different bandlimit than the input. `InvFourier` is the read-only counterpart used to sample $\lambda$ for plots.
+
+**`escnn2/kernels/irreps_mapping.py`** — `IrrepsMapFourierBLact` is *the* learnable object.
+- `self.fts_in` (`nn.Parameter`) holds the unnormalised Fourier coefficients, initialised to **uniform** $\lambda$ (1 on the trivial irrep, 0 elsewhere) — so training starts from an exactly equivariant model.
+- `forward(j_basis, j_cg)` returns the mapping matrix $c^{jj'}$: gather the normalised coefficients for the irreps in the bandlimited tensor product $j\otimes j'$, block-diagonalise them, and conjugate by the change of basis.
+- Irrep pairs whose bandlimited tensor product is empty are recorded in `empty_tensor_prod` and short-circuit to a zero-width tensor. Callers must tolerate `shape[0] == 0`.
+- `kl_divergence(other)` implements the paper's regulariser against a previous layer's map (detached) or against uniform when `other is None`.
+- `get_distribution(...)` samples the learnt $\lambda$ per rotation axis (and optionally over the whole 3D group via Euler vectors) for visualisation.
+- **Caching / recompute protocol (easy to break):** a module-level `set_grad_flag.recompute_ft` dict plus a backward hook on `fts_in` marks an instance dirty. `get_fourier_transforms` only re-runs the (expensive) softmax normalisation and only clears the `self.c` / `self.psi_fts` caches when the flag is set or the device changed. Consequence: **the normalisation is refreshed once per parameter update, not once per forward pass**. In a forward-only loop (no `.backward()`, as in the timing loops in `2dtest.py`) $\lambda$ never refreshes — fine for benchmarking, wrong if you're measuring accuracy.
+
+**`escnn2/kernels/wignereckart_solver.py`** — the solver, ~2800 lines of which only two classes are live:
+- `LearnableWignerEckartBasis` — for $G$ acting directly (e.g. O(2) on R²).
+- `LearnableRestrictedWignerEckartBasis` — for $G < G'$, building the $G$-steerable basis implicitly from a $G'$-steerable one (e.g. SO(2) ≤ O(2), all the discrete subgroup cases). This is the path most experiments take.
+
+Everything else in the file is **dead code kept for reference**: `WignerEckartBasis`, `RestrictedWignerEckartBasis` (unmodified copies of escnn's), and anything suffixed `OLD`/`OLDOLD`. Same for `escnn2/kernels/wignereckart_solver_old.py` and `escnn2/learnable_basis.py::PrelimLearnableWignerEckartBasis`. Don't "fix" them.
+
+In both live classes the hot path is `coeff(idx_basis, idx_cg_j)` → `sample_harmonics(points, out)`: contract the Clebsch-Gordan coefficients with the $c^{jj'}$ from the irrepmap (and, in the restricted case, the irrep-restriction coefficients `id_coeffs_*`), then contract against the sampled steerable harmonics `Ys`. `attrs_j_iter` / `attrs_j` / `dim_harmonic` must stay consistent with the tensor layout produced by `sample_harmonics` — the basis-element attribute dicts are what `BlocksBasisSampler` uses to lay out the weight vector, so an off-by-one there corrupts weights silently rather than raising.
+
+### Sampler vs. expansion
+
+Vanilla escnn precomputes the steerable basis once into a tensor (`BlocksBasisExpansion`). Here the basis *depends on parameters*, so it must be rebuilt every forward pass: `escnn2/basissampler_blocks.py::BlocksBasisSampler` and `escnn2/basissampler_singleblock.py::SingleBlockBasisSampler` re-sample on a grid of points passed in at call time. Implications:
+
+- `_RdConv` converts `self.grid` to a `torch.Tensor` in the learnable path (it stays numpy otherwise) and calls `basisexpansion(weights, grid)`.
+- `block_basissampler` is constructed with `recompute=True`, bypassing the `_stored_filters` reuse cache.
+- `normalise_basis=True` (default) calls `BlocksBasisSampler.normalize(grid)` **once at construction** under `no_grad`, freezing per-element norms into a `norms` buffer. Changing the grid later invalidates them.
+- Layer construction is therefore slow and forward passes are dominated by basis resampling, not convolution.
+
+### `layer_id`: shared degree of equivariance (and global state)
+
+Layers with the same `layer_id` share one `IrrepsMapFourierBLact`, i.e. one learnt $\lambda$. Sharing is implemented with **process-global caches**:
+
+- `IrrepsMapFourierBLact._cached_instances`, keyed `(layer_id, str(group), L)`.
+- `Learnable*WignerEckartBasis._cached_instances`, keyed `(basis, psi_in.id, psi_out.id, layer_id)`.
+- `_RdConv._layer_ids` is a **class-level set**; when `layer_id=None` the layer takes `max(existing)+1`, so IDs auto-increment across every conv ever constructed in the process.
+
+So building two models in one process silently makes them share equivariance parameters unless IDs are disjoint. `networks/networks_cnn.py` handles this with an explicit `id_generator = lambda layer, channel: (channel*10 + layer*(not one_eq)) + 100*iteration` — the `100*iteration` offset is what keeps repeated runs in a sweep from colliding. Preserve that pattern when adding networks or scripts that build more than one model.
+
+### Losses (`experiments/util.py`)
+
+The regularisers are not inside the modules; the training loop must assemble them:
+
+```python
+irrepmaps = get_irrepsmaps(model)                 # collects all IrrepsMapFourierBLact submodules
+kl_loss, kl_uniform = get_kl_loss(irrepmaps)      # per-layer KL vs. layer_id-1; vs. uniform for the first
+shift_loss = get_shift_loss(irrepmaps)            # alignment loss: -activation.identity_val
+loss = task_loss + config.kl_div*kl_loss + config.kl_uniform*kl_uniform + config.alignment_loss*shift_loss
+```
+
+`get_kl_loss` pairs layers by `layer_id` and `layer_id - 1`, so **non-contiguous layer IDs silently fall back to the uniform prior**. Both loss helpers read state (`activation.z`, `fts_out`, `identity_val`) written during the forward pass — call them *after* the forward, never before. Corresponding CLI flags: `-L`, `-L_out`, `-kl`, `-kl_U`, `-align`, `--learn_eq`, `--one_eq`, `--no_norm`.
+
+The alignment loss keeps the mode of $\lambda$ at the identity so the learnt degree of equivariance stays interpretable. To make it stable, `IrrepsMapFourierBLact` requests `identity_grid=True`, which adds ~100 extra samples clustered near the identity; it also picks grid `type="thomson"` for 3D groups (with a doubled sample count to compensate for the non-uniform grid) and `"regular"` otherwise.
+
+### Other subsystems
+
+- `escnn2/implicit_kernels/` — alternative kernel parameterisation by an equivariant MLP over coordinates (`ImplicitConv`, `ImplicitKernel`, `MLP`) instead of an analytic basis; also honours `learnable_eq`. Reached via `--implicit` in the experiment scripts.
+- `escnn2/linear.py` + `escnn2/kernels_on_point.py` — the `Linear` (0-dimensional base space) equivalent, used by the MLP experiments.
+- `networks/networks_cnn.py` — all CNN architectures (`SteerableCNN`, `SteerableCNN3D`, `SteerableCNN3DResnet`, plus `SteerableRPP*` Residual-Pathway-Prior baselines and plain-CNN controls). Very repetitive by design: each block repeats the conv/dropout/batchnorm/activation stanza with its own `layer_id`, so edits usually need applying to every block.
+- `data/` — `MNIST_Double`, ModelNet, and synthetic vector datasets.
+
+## Performance work
+
+**Read [`benchmarks/README.md`](benchmarks/README.md) first** — it is the working log for the GPU-efficiency effort on this branch: the profiling diagnosis, the optimisations now in place, the correctness tests, the measurement pitfalls, and a prioritised list of what is left. Summary of what landed:
+
+- The basis reconstruction is linear and homogeneous in the irrep mapping's normalised Fourier coefficients (`fts_out`), and everything else in it is constant after construction. Two levels of fusion exploit this by *measuring* that constant map from the original code: `escnn2/fused_basis.py` (basis-level, collapses a layer to one GEMM, memory-budgeted) and `_CoeffFusionMixin` in `escnn2/kernels/wignereckart_solver.py` (coeff-level, ~20x cheaper in memory, used when the basis-level map is over budget).
+- The original per-irrep-pair implementations survive as `_coeff_reference` and are what the constant maps are measured from — do not delete them.
+- Both are switchable for A/B work: `escnn2.basissampler_singleblock.FUSE_LEARNABLE_BASIS` and `escnn2.kernels.wignereckart_solver.FUSE_COEFF`.
+- Result: ~20x faster training iterations for the 2D `SteerableCNN` (400 → 20 ms), 1.9x for the 3D one, verified equivalent to the original to ≤1.3e-6 including gradients.
+
+Earlier context, still relevant to anyone reading the git history:
+
+- Both live `sample_harmonics` implementations now take a single contiguous *view* of all coefficient blocks for a basis harmonic out of the fused constant map (`_coeff_group`) and feed one `einsum("lmno,qio->qlimn", coeff_all, Ys)`. Before the fusion work they rebuilt each block and `torch.cat`-ed them, which is where the per-block device-to-device copies came from.
+- An earlier attempt (commit `d545764`) additionally cached `coeff_all` per forward pass, keyed on `id(points[js[0]])`, and wrapped the contraction in `@torch.compile(mode="reduce-overhead")`. Commit `11b1e9e` **reverted both** — check `git show d545764` before re-proposing that approach.
+- `LearnableRestrictedWignerEckartBasis.coeff` explicitly disables `torch.backends.opt_einsum` around its 3-operand einsum (opt_einsum's path search costs more than it saves at these tiny shapes). `torch._dynamo.config.cache_size_limit = 200` at module scope accommodates the many distinct shapes.
+- `_cache_cg_and_id_coeffs` plus the large commented-out `sample_harmonics` in `LearnableRestrictedWignerEckartBasis` are an **abandoned** block-diagonal fusion attempt, left in place as a record. It is not called by anything live.
+- Profile with `experiments/cnn_profile.py` (tensorboard trace) or the timing loops in `2dtest.py`/`3dtest.py`. When benchmarking with `torch.compile`, `torch.compiler.cudagraph_mark_step_begin()` is needed before each iteration to avoid cudagraph aliasing errors.

@@ -446,14 +446,30 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         """
         # Only recompute the normalization of the fts when update was performed
         # or device changed.
-        if set_grad_flag.recompute_ft[self] or self._dev != self.fts_in.device:
+        # The third condition guards a silent-wrong-gradient case: if fts_out was
+        # last computed inside torch.no_grad() (an eval pass, a normalisation probe)
+        # the dirty flag was cleared along with it, so a subsequent training forward
+        # would reuse a detached fts_out and never propagate a gradient to fts_in.
+        _stale_detached = (
+            torch.is_grad_enabled()
+            and self.fts_in.requires_grad
+            and getattr(self, "fts_out", None) is not None
+            and self.fts_out.grad_fn is None
+        )
+        if (
+            set_grad_flag.recompute_ft[self]
+            or self._dev != self.fts_in.device
+            or _stale_detached
+        ):
             # Remove cached maps
             self.c = {}
             self.psi_fts = {}
-            # Compute normalized fts
-            fts_in = self.activation.in_type(self.fts_in.view(1, -1))
-            fts_out = self.activation(fts_in)
-            self.register_buffer("fts_out", fts_out.tensor.flatten())
+            # Compute normalized fts. Call the tensor-level core directly: wrapping
+            # this in a GeometricTensor only to unwrap it again costs more Python
+            # time (FieldType construction and equality checks) than the arithmetic,
+            # and this runs once per layer per parameter update.
+            fts_out = self.activation.normalise(self.fts_in.view(1, 1, -1))
+            self.register_buffer("fts_out", fts_out.flatten())
             if hasattr(self.activation, "identity_val"):
                 self.shift_loss = -self.activation.identity_val
             else:

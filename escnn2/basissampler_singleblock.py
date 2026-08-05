@@ -7,7 +7,13 @@ from typing import Callable, Dict, Iterable, Union, Tuple
 import torch
 import numpy as np
 
+from .fused_basis import build_fused_basis, collect_irrepmaps
+
 __all__ = ["SingleBlockBasisSampler", "block_basissampler"]
+
+# Fusing the constant part of the learnable basis (see escnn2/fused_basis.py) can be
+# disabled for debugging / A-B measurement.
+FUSE_LEARNABLE_BASIS = True
 
 
 class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
@@ -50,8 +56,14 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
         # to normalize the basis
         self.register_buffer("sizes", sizes)
 
-    def forward(self, points: torch.Tensor) -> torch.Tensor:
-        assert len(points.shape) == 2
+        # Lazily-built constant linear map from the learnable Fourier coefficients
+        # to the sampled basis; see escnn2/fused_basis.py. `None` means "not built
+        # yet", `False` means "not applicable / too large, use the slow path".
+        self._fused = None
+        self._irrepmaps = collect_irrepmaps(self.basis)
+
+    def _sample_reference(self, points: torch.Tensor) -> torch.Tensor:
+        """The original sampling path: rebuild the basis from its small blocks."""
         basis = self.basis.sample(points)
 
         norms = getattr(self, "norms", None)
@@ -65,9 +77,35 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
         else:
             basis = basis[mask] * self.sizes.permute(3, 0, 1, 2)[mask]
 
-        basis = basis.permute((3, 1, 2, 0))
+        return basis.permute((3, 1, 2, 0))
 
-        return basis
+    def forward(self, points: torch.Tensor) -> torch.Tensor:
+        assert len(points.shape) == 2
+
+        if self._irrepmaps and FUSE_LEARNABLE_BASIS:
+            fused = self._fused
+            if fused is None or (fused is not False and not fused.valid_for(points)):
+                fused = self._build_fused(points)
+            if fused is not False:
+                # Refresh the normalised Fourier coefficients exactly as the slow
+                # path would -- this is the call that consumes the `fts_in` dirty
+                # flag and sets `z` / `shift_loss` for the KL and alignment losses.
+                for im in self._irrepmaps:
+                    im.get_fourier_transforms([])
+                # ... then replace the entire basis reconstruction with one GEMM.
+                return fused([im.fts_out for im in self._irrepmaps])
+
+        return self._sample_reference(points)
+
+    def _build_fused(self, points: torch.Tensor):
+        fused = build_fused_basis(
+            lambda: self._sample_reference(points), self._irrepmaps, points
+        )
+        self._fused = fused if fused is not None else False
+        return self._fused
+
+    def _invalidate_fused(self):
+        self._fused = None
 
     def get_element_info(self, id: int) -> Dict:
         idx = 0
@@ -120,6 +158,9 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
         norms = norms.view(b, *([1] * (len(sampled_basis.shape) - 1)))
 
         self.register_buffer("norms", norms)
+
+        # The fused map folds `norms` in as a constant, so it is stale now.
+        self._invalidate_fused()
 
     def __eq__(self, other):
         if isinstance(other, SingleBlockBasisSampler):

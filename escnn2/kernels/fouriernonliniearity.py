@@ -269,8 +269,9 @@ class FTSoftmaxNormalisation(EquivariantModule):
         Args:
             f (torch.Tensor): The sampled likelihood
             total_max (torch.tensor): the maximum likelihood"""
-        f = f - total_max
-        self.identity_val = (f)[:, :, self.identiy_ind]
+        # Index first, then subtract: shifting the whole grid only to keep one
+        # element allocates and writes the full logits tensor for nothing.
+        self.identity_val = f[:, :, self.identiy_ind] - total_max
 
     def softmax(self, logits: torch.Tensor, logits_max: torch.Tensor) -> torch.Tensor:
         r"""Applies softmax non-linearity on the logits to compute the true likelihood.
@@ -288,6 +289,64 @@ class FTSoftmaxNormalisation(EquivariantModule):
         f = logits_exp / logits_exp_sum
         self.z = torch.log(logits_exp_sum) + logits_max
         return f
+
+    def _stacked_A(self) -> Tuple[torch.Tensor, int]:
+        """``A`` and ``A_identity`` stacked into one matrix, so the two inverse
+        Fourier transforms become a single contraction.
+
+        Cached as a non-persistent buffer: it follows ``.to()`` like a buffer but
+        stays out of ``state_dict``, so existing checkpoints still load.
+        """
+        if not hasattr(self, "A_identity"):
+            return self.A, self.A.shape[0]
+        stacked = getattr(self, "A_stacked", None)
+        if stacked is None or stacked.device != self.A.device or stacked.dtype != self.A.dtype:
+            self.register_buffer(
+                "A_stacked", torch.cat([self.A, self.A_identity], dim=0), persistent=False
+            )
+        return self.A_stacked, self.A.shape[0]
+
+    def normalise(self, x_hat: torch.Tensor) -> torch.Tensor:
+        r"""Tensor-level core of :meth:`forward`.
+
+        Split out so that callers which already hold a plain tensor -- notably
+        :class:`~escnn2.kernels.irreps_mapping.IrrepsMapFourierBLact`, which invokes
+        this once per parameter update per layer -- can skip building and validating
+        a GeometricTensor. Both entry points share this implementation so they
+        cannot drift apart.
+
+        Args:
+            x_hat (torch.Tensor): unnormalised coefficients, shape
+                ``(b, channels, rho.size, *spatial)``
+
+        Returns:
+            the normalised coefficients, shape ``(b, channels, rho_out.size, *spatial)``
+        """
+        A_all, n_grid = self._stacked_A()
+
+        # One contraction for the main grid and the identity grid together.
+        logits_all = torch.einsum("bcf...,gf->bcg...", x_hat, A_all)
+        logits = logits_all[:, :, :n_grid, ...]
+
+        logits_max = torch.max(logits)
+        # logits_max is already a 0-dim tensor; re-reducing it was a no-op.
+        x_logits = logits - logits_max
+
+        y = self.softmax(x_logits, logits_max)
+
+        if logits_all.shape[2] > n_grid:
+            # torch.maximum, not the builtin max(): comparing two 0-dim CUDA
+            # tensors with Python's max() forces a device->host sync every
+            # forward pass, stalling the pipeline to compute the same value.
+            total_logits_max = torch.maximum(
+                logits_max, torch.max(logits_all[:, :, n_grid:, ...])
+            )
+        else:
+            total_logits_max = logits_max
+
+        self.update_identity_val(logits, total_logits_max)
+
+        return torch.einsum("bcg...,fg->bcf...", y, self.Ainv)
 
     def forward(self, input: GeometricTensor) -> GeometricTensor:
         r"""
@@ -309,20 +368,7 @@ class FTSoftmaxNormalisation(EquivariantModule):
             shape[0], len(self.in_type), self.rho.size, *shape[2:]
         )
 
-        logits = torch.einsum("bcf...,gf->bcg...", x_hat, self.A)
-        logits_max = torch.max(logits)
-        x_logits = logits - torch.max(logits_max)
-
-        y = self.softmax(x_logits, logits_max)
-
-        total_logits_max = logits_max
-        if hasattr(self, "A_identity"):
-            logits_id = torch.einsum("bcf...,gf->bcg...", x_hat, self.A_identity)
-            total_logits_max = max(logits_max, torch.max(logits_id))
-
-        self.update_identity_val(logits, total_logits_max)
-
-        y_hat = torch.einsum("bcg...,fg->bcf...", y, self.Ainv)
+        y_hat = self.normalise(x_hat)
 
         y_hat = y_hat.reshape(shape[0], self.out_type.size, *shape[2:])
 

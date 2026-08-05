@@ -8,7 +8,9 @@ from .irreps_mapping import (
     IrrepsMapFourier,
     IrrepsMapFourierBL,
     IrrepsMapFourierBLact,
+    set_grad_flag,
 )
+from ..fused_basis import _inject_fts_out
 
 from escnn.group import *
 
@@ -31,6 +33,149 @@ __all__ = [
 ]
 
 torch._dynamo.config.cache_size_limit = 200
+
+# Serve the coefficient blocks from one precomputed constant map (see
+# _CoeffFusionMixin) instead of rebuilding them per irrep pair. Set to False to get
+# the original per-block reconstruction, for A-B measurement and as the reference in
+# the numerical-equivalence tests.
+FUSE_COEFF = True
+
+
+class _CoeffFusionMixin:
+    r"""Replaces per-irrep-pair coefficient reconstruction with one constant GEMM.
+
+    The coefficient blocks are linear and homogeneous in the irrep mapping's
+    normalised Fourier coefficients :math:`\hat\lambda` (``fts_out``), and every other
+    tensor in their construction -- Clebsch-Gordan coefficients, change of basis,
+    endomorphism bases, irrep-restriction coefficients -- is fixed at construction
+    time. So the whole collection of blocks is one constant matrix times
+    :math:`\hat\lambda`, which we measure once by probing the reference
+    implementation with unit vectors.
+
+    This is the memory-cheap counterpart of the basis-level fusion in
+    ``escnn2/fused_basis.py``: it keeps the (few) contractions against the sampled
+    harmonics, but its constant matrix is roughly ``n_points * multiplicity / dim(j)``
+    times smaller, which is what makes it usable for the wide 3D layers where the
+    basis-level map does not fit in the memory budget.
+
+    Subclasses provide ``_coeff_reference`` and ``_coeff_is_empty``.
+
+    The block layout is grouped by basis harmonic, so ``sample_harmonics`` can take a
+    single contiguous *view* per harmonic instead of concatenating blocks -- that
+    alone removes the per-block device-to-device copies.
+    """
+
+    def _coeff_reference(self, idx_basis: int, idx_cg_j: int) -> torch.Tensor:
+        raise NotImplementedError
+
+    def _coeff_is_empty(self, idx_basis: int, idx_cg_j: int) -> bool:
+        raise NotImplementedError
+
+    def _n_cg(self) -> int:
+        raise NotImplementedError
+
+    def _build_coeff_fusion(self, device):
+        """Measure the constant map; populates ``_coeff_map`` and the index tables."""
+        irrepmap = self._irrepmap
+        if not hasattr(irrepmap, "fts_out"):
+            irrepmap.get_fourier_transforms([])
+        F = irrepmap.fts_out.numel()
+
+        # Layout: blocks grouped by basis harmonic, in the order sample_harmonics
+        # consumes them.
+        keys, group_slices, shapes = [], {}, {}
+        offset = 0
+        for b_basis in range(len(self.js)):
+            start = offset
+            for b_cg in range(self._n_cg()):
+                if self._coeff_is_empty(b_basis, b_cg):
+                    continue
+                with torch.no_grad():
+                    shape = tuple(self._coeff_reference(b_basis, b_cg).shape)
+                n = int(np.prod(shape)) if shape else 0
+                if n == 0:
+                    continue
+                keys.append((b_basis, b_cg))
+                shapes[(b_basis, b_cg)] = (offset, offset + n, shape)
+                offset += n
+            group_slices[b_basis] = (start, offset)
+
+        total = offset
+        M = torch.zeros((total, F), device=device, dtype=torch.float32)
+        if total:
+            with torch.no_grad():
+                for f in range(F):
+                    e = torch.zeros(F, device=device, dtype=torch.float32)
+                    e[f] = 1.0
+                    with _inject_fts_out(irrepmap, e):
+                        for key in keys:
+                            lo, hi, _ = shapes[key]
+                            M[lo:hi, f] = self._coeff_reference(*key).reshape(-1)
+
+        # Probing ran under no_grad; force the next real forward to rebuild fts_out
+        # with autograd attached so the gradient to fts_in is not silently dropped.
+        set_grad_flag.recompute_ft[irrepmap] = True
+
+        self.register_buffer("_coeff_map", M, persistent=False)
+        self._coeff_shapes = shapes
+        self._coeff_groups = group_slices
+        self._coeff_total = total
+        self._coeff_flat_cache = None
+
+    def _ensure_coeff_fusion(self, device):
+        if getattr(self, "_coeff_map", None) is None or self._coeff_map.device != device:
+            self._build_coeff_fusion(device)
+
+    def _coeff_flat(self, device) -> torch.Tensor:
+        """All coefficient blocks, flattened, as one contraction against fts_out."""
+        self._ensure_coeff_fusion(device)
+        irrepmap = self._irrepmap
+        irrepmap.get_fourier_transforms([])
+        fts_out = irrepmap.fts_out
+        cached = self._coeff_flat_cache
+        # Reuse within a forward pass only when gradients are off: a cached tensor
+        # carrying a grad_fn from an earlier iteration would reference a freed graph.
+        if cached is not None and not torch.is_grad_enabled() and cached[0] is fts_out:
+            return cached[1]
+        flat = self._coeff_map @ fts_out.reshape(-1).to(self._coeff_map.dtype)
+        self._coeff_flat_cache = (fts_out, flat)
+        return flat
+
+    def coeff(self, idx_basis: int, idx_cg_j: int) -> torch.Tensor:
+        """Coefficient block for an (basis harmonic, CG irrep) pair, as a fused view."""
+        if not FUSE_COEFF:
+            return self._coeff_reference(idx_basis, idx_cg_j)
+        entry = getattr(self, "_coeff_shapes", None)
+        if entry is None:
+            self._ensure_coeff_fusion(self._irrepmap.fts_in.device)
+            entry = self._coeff_shapes
+        key = (idx_basis, idx_cg_j)
+        if key not in entry:
+            # Structurally empty block: fall back to the reference, which returns
+            # the correctly-shaped zero-width tensor.
+            return self._coeff_reference(idx_basis, idx_cg_j)
+        lo, hi, shape = entry[key]
+        return self._coeff_flat(self._coeff_map.device)[lo:hi].view(shape)
+
+    def _coeff_group(self, idx_basis: int, device):
+        """Contiguous view of every block for one basis harmonic, or None if empty."""
+        if not FUSE_COEFF:
+            # Reference behaviour: rebuild each block and concatenate them.
+            parts = [
+                c.reshape(-1)
+                for c in (
+                    self._coeff_reference(idx_basis, b)
+                    for b in range(self._n_cg())
+                    if not self._coeff_is_empty(idx_basis, b)
+                )
+                if c.numel()
+            ]
+            return torch.cat(parts) if parts else None
+        self._ensure_coeff_fusion(device)
+        lo, hi = self._coeff_groups[idx_basis]
+        if hi == lo:
+            return None
+        return self._coeff_flat(device)[lo:hi]
 
 
 def direct_sum(matrices):
@@ -64,7 +209,7 @@ def direct_sum(matrices):
     return result
 
 
-class LearnableWignerEckartBasis(IrrepBasis):
+class LearnableWignerEckartBasis(_CoeffFusionMixin, IrrepBasis):
     def __init__(
         self,
         basis: SteerableFiltersBasis,
@@ -169,9 +314,14 @@ class LearnableWignerEckartBasis(IrrepBasis):
         for b, j in enumerate(self._js_cg):
             self.register_buffer(f"clebsch_gordan_{b}", _cg[b])
 
-    def coeff(self, idx_basis: int, idx_cg_j: int) -> torch.Tensor:
+    def _coeff_reference(self, idx_basis: int, idx_cg_j: int) -> torch.Tensor:
         r"""Uses the irrepmapping to compute the coefficients for the basis using basis irrep and irrep from
          clebsch-gordan decomposition.
+
+        This is the reference implementation. ``coeff`` (from _CoeffFusionMixin)
+        serves the same values out of one precomputed constant map; this is kept as
+        the definition of the computation and is what the map is measured from.
+
         Args:
             idx_baxis (int): index of the basis irrep.
             idx_cg_j (int): index of clebsch gordan irrep
@@ -182,6 +332,12 @@ class LearnableWignerEckartBasis(IrrepBasis):
         j_basis, (j_cg, _) = self.js[idx_basis], self._js_cg[idx_cg_j]
         c = self._irrepmap(j_basis, j_cg)
         return torch.einsum("nmsi,koi->ksnmo", clebsch, c)
+
+    def _coeff_is_empty(self, idx_basis: int, idx_cg_j: int) -> bool:
+        return (self.js[idx_basis], self._js_cg[idx_cg_j][0]) in self._empty_c
+
+    def _n_cg(self) -> int:
+        return len(self._js_cg)
 
     def sample_harmonics(
         self, points: Dict[Tuple, torch.Tensor], out: Dict[Tuple, torch.Tensor] = None
@@ -220,22 +376,15 @@ class LearnableWignerEckartBasis(IrrepBasis):
             if j_basis not in out:
                 continue
 
-            # Collect all coeff tensors for this j_basis and concatenate them,
-            # then do a single fused einsum instead of N_cg separate ones.
-            # This reduces CUDA kernel launches from N_js*N_cg to N_js.
-            parts = []
-            for b_cg, (j_cg, _) in enumerate(self._js_cg):
-                if (j_basis, j_cg) in self._empty_c:
-                    continue
-                coeff = self.coeff(b_basis, b_cg)
-                k, s, m, n, o = coeff.shape
-                parts.append(coeff.view(k * s, m, n, o))
-
-            if not parts:
-                continue
-
-            coeff_all = torch.cat(parts, dim=0)
+            # All coefficient blocks for this basis harmonic come out of the fused
+            # constant map already adjacent in memory, so this is a view rather than
+            # a concatenation of N_cg separately-computed tensors, and feeds a single
+            # einsum. Kernel launches drop from O(N_js * N_cg) to O(N_js).
             Ys = points[j_basis]
+            group = self._coeff_group(b_basis, Ys.device)
+            if group is None:
+                continue
+            coeff_all = group.view(-1, self.out_irrep.size, self.in_irrep.size, Ys.shape[2])
             out[j_basis].view(
                 (
                     Ys.shape[0],
@@ -396,7 +545,7 @@ class LearnableWignerEckartBasis(IrrepBasis):
         return cls._cached_instances[key]
 
 
-class LearnableRestrictedWignerEckartBasis(IrrepBasis):
+class LearnableRestrictedWignerEckartBasis(_CoeffFusionMixin, IrrepBasis):
     def __init__(
         self,
         basis: SteerableFiltersBasis,
@@ -582,7 +731,20 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
         coeff = torch.cat(coeff, dim=0)
         return coeff
 
-    def coeff(self, idx: int, idx_cg_j: int) -> torch.Tensor:
+    def _coeff_is_empty(self, idx_basis: int, idx_cg_j: int) -> bool:
+        # Shape-only test, so it is safe to evaluate before the fused map exists.
+        j_star = self.js[idx_basis]
+        _j_cg, _ = self._js_G[idx_cg_j]
+        return not any(
+            self._irrepmap.dim(self._j_stars_restriction[j_star][t][0], _j_cg)
+            for t in range(getattr(self, f"nr_restrictions_{idx_basis}"))
+        )
+
+    def _n_cg(self) -> int:
+        return len(self._js_G)
+
+    def _coeff_reference(self, idx: int, idx_cg_j: int) -> torch.Tensor:
+        """Reference implementation; ``coeff`` serves these values from the fused map."""
         opt_einsum.enabled = False
         j_star = self.js[idx]
         _j_cg, _ = self._js_G[idx_cg_j]
@@ -850,20 +1012,14 @@ class LearnableRestrictedWignerEckartBasis(IrrepBasis):
             if j_star_basis not in out:
                 continue
 
-            # Collect all coeff tensors for this j_star_basis and concatenate them,
-            # then do a single fused einsum instead of N_js_G separate ones.
-            # This reduces CUDA kernel launches from N_js*N_js_G to N_js.
-            parts = []
-            for b_cg in range(len(self._js_G)):
-                coeff = self.coeff(b_star_basis, b_cg)
-                if coeff.numel() > 0:
-                    parts.append(coeff)
-
-            if not parts:
-                continue
-
-            coeff_all = torch.cat(parts, dim=0)
+            # One contiguous view of every coefficient block for this harmonic out of
+            # the fused constant map, then a single einsum -- no per-block
+            # reconstruction and no concatenation. See _CoeffFusionMixin.
             Ys = points[j_star_basis]
+            group = self._coeff_group(b_star_basis, Ys.device)
+            if group is None:
+                continue
+            coeff_all = group.view(-1, self.out_irrep.size, self.in_irrep.size, Ys.shape[2])
             out[j_star_basis].view(
                 (
                     Ys.shape[0],
