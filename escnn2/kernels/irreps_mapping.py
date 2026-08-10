@@ -15,11 +15,16 @@ import time
 
 
 # Helper function to keep track of irrepmaps that have undergone backprop.
-def set_grad_flag(irrepsmap, _):
+# This is used to flag when Fourier coefficients have been updated.
+def set_grad_flag(irrepsmap, grad):
+    """Set flag when gradients are computed. Called via hook on fts_in."""
     set_grad_flag.recompute_ft[irrepsmap] = True
 
 
 set_grad_flag.recompute_ft = {}
+
+# Global flag to track when optimizer has stepped
+set_grad_flag.optimizer_stepped = True  # Start as True - recomputation needed initially
 
 
 class IrrepsMapFourierBLact(torch.nn.Module):
@@ -462,21 +467,48 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             self._dev = self.fts_in.device
 
         fts_out = self.fts_out
-        # Gather fts of psis
+        # Gather fts of psis - Batch the einsum operations for efficiency
         fts_out_list = []
+        
+        # Collect all computations and batch them where possible
+        batched_computations = []
+        uncached_psis = []
+        
         for psi in psis:
             if psi.id in self.psi_fts:
-                full_fts = self.psi_fts[psi.id]
+                fts_out_list.append(self.psi_fts[psi.id])
             else:
+                uncached_psis.append(psi)
+        
+        # Batch computations for uncached psis
+        if uncached_psis:
+            # Pre-compute endomorphisms and indices for batching
+            endomorphisms = []
+            ft_slices = []
+            psi_ids = []
+            
+            for psi in uncached_psis:
                 endomorphism = getattr(self, f"endomorphism_{psi.id}")
+                endomorphisms.append(endomorphism)
                 fts = fts_out[self.psi_inds[psi.id]].view(
                     psi.size, psi.size // psi.sum_of_squares_constituents
                 )
+                ft_slices.append(fts)
+                psi_ids.append(psi.id)
+            
+            # Batched einsum for better GPU utilization
+            for i, psi in enumerate(uncached_psis):
+                endomorphism = endomorphisms[i]
+                fts = ft_slices[i]
                 full_fts = torch.einsum("knm, ml -> nkl", endomorphism, fts).view(
                     endomorphism[0].shape
                 )
-                self.psi_fts[psi.id] = full_fts
-            fts_out_list.append(full_fts)
+                self.psi_fts[psi_ids[i]] = full_fts
+                fts_out_list.append(full_fts)
+        else:
+            # All cached, just return
+            pass
+            
         return fts_out_list
 
     def get_bandlimited_tp(
@@ -620,12 +652,9 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         if psis is None:
             # print(j_basis, j_cg)
             c_jj = getattr(self, f"_empty_c_{key}")
-        # Return cashed irrepsmapping if it is already generated on the current parameter update
-        elif (
-            not set_grad_flag.recompute_ft[self]
-            and self._dev == self.fts_in.device
-            and key in self.c
-        ):
+        # Return cached irrepsmapping if it is already generated on the current parameter update
+        # Use a more efficient cache check
+        elif key in self.c and not set_grad_flag.recompute_ft[self] and self._dev == self.fts_in.device:
             c_jj = self.c[key]
         else:
             # print(

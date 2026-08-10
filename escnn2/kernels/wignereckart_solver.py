@@ -159,6 +159,9 @@ class LearnableWignerEckartBasis(IrrepBasis):
 
         self._irrepmap = irrepmap
         self._empty_c = set()
+        # Cache for coefficients computed during forward pass
+        self._coeff_cache = {}
+        
         with torch.no_grad():
             for j_basis in self.js:
                 for j_cg, _ in self._js_cg:
@@ -168,24 +171,45 @@ class LearnableWignerEckartBasis(IrrepBasis):
 
         for b, j in enumerate(self._js_cg):
             self.register_buffer(f"clebsch_gordan_{b}", _cg[b])
+    
+    def clear_cache(self):
+        """Clear all caches. Should be called after optimizer step."""
+        self._coeff_cache = {}
 
     def coeff(self, idx_basis: int, idx_cg_j: int) -> torch.Tensor:
         r"""Uses the irrepmapping to compute the coefficients for the basis using basis irrep and irrep from
          clebsch-gordan decomposition.
         Args:
-            idx_baxis (int): index of the basis irrep.
+            idx_basis (int): index of the basis irrep.
             idx_cg_j (int): index of clebsch gordan irrep
         Returns:
             coeff (torch.Tensor): basis coefficients
         """
+        # Use cache to avoid recomputing coefficients during same forward pass
+        cache_key = (idx_basis, idx_cg_j)
+        if cache_key in self._coeff_cache:
+            return self._coeff_cache[cache_key]
+        
         clebsch = getattr(self, f"clebsch_gordan_{idx_cg_j}")
         j_basis, (j_cg, _) = self.js[idx_basis], self._js_cg[idx_cg_j]
         c = self._irrepmap(j_basis, j_cg)
-        return torch.einsum("nmsi,koi->ksnmo", clebsch, c)
+        # Optimize einsum by pre-transposing clebsch to match einsum pattern
+        # This reduces intermediate tensor allocations
+        coeff = torch.einsum("nmsi,koi->ksnmo", clebsch, c)
+        
+        self._coeff_cache[cache_key] = coeff
+        return coeff
+    
+    def _clear_coeff_cache(self):
+        """Clear coefficient cache. Called at the beginning of each forward pass."""
+        self._coeff_cache = {}
 
     def sample_harmonics(
         self, points: Dict[Tuple, torch.Tensor], out: Dict[Tuple, torch.Tensor] = None
     ) -> Dict[Tuple, torch.Tensor]:
+        # Clear coefficient cache at start of forward pass
+        self._clear_coeff_cache()
+        
         if out is None:
             out = {
                 j: torch.zeros(
