@@ -36,6 +36,23 @@ Single `R2Conv` / `R3Conv` layers (`bench.py`), training iteration:
 The learnable path is no longer dominated by basis reconstruction: for `cnn3d` it now
 costs the same as fixed equivariance, and for the 2D nets it is within 1.5×.
 
+A wide single layer (O(2), L=4, **128 → 128** fields of 4 irreps, batch 32, 28×28),
+via `python experiments/cnn_profile_claude.py --compare`:
+
+| mode | ms/iter | vs original | fused map |
+|---|---|---|---|
+| `original` | 39.65 | reference | — |
+| `coeff` (coeff-level only) | 25.78 | 1.5× | ~0 MiB |
+| `fused` (both) | **3.04** | **13.0×** | 4.6 MiB |
+| `fixed` (non-learnable) | 2.81 | 14.1× | — |
+
+Two things worth noting. The learnable path is now within **1.08×** of fixed
+equivariance on a large layer. And the fused map is **4.6 MiB — the same size as for
+the 32 → 48 layer**: samplers are built per pair of *representations*, so `T` does not
+grow with layer width, only with the representation size, the number of sampling
+points and the bandlimit. Widening a network is therefore free as far as these maps
+are concerned.
+
 ---
 
 ## 2. Diagnosis
@@ -239,6 +256,7 @@ oracle, so it generalises to 3D without hand-deriving axis conventions.
 | `count_calls.py` | how many times each stage runs per forward, and how few numbers it produces |
 | `micro.py` | breakdown of what remains (normalisation vs GEMM vs weights contraction) |
 | `test_fused_equivalence.py`, `test_numerics.py`, `goldens.pt` | correctness |
+| `../experiments/cnn_profile_claude.py` | flagged variant of `cnn_profile.py`: `-m {fused,coeff,original,fixed}`, `--compare`, `--no-trace`, and the layer geometry as CLI arguments |
 | `baseline.json`, `fused_v1.json`, `fused_v2.json` | raw measurements |
 
 Two switches for A/B measurement, both default `True`:
