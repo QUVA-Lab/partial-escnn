@@ -31,20 +31,20 @@ if __name__ == "__main__":
     # exit()
 
     in_type_so2 = nn.FieldType(
-        act_so2, [group.directsum([act_so2.irreps[i] for i in range(4)])] * 32
+        act_so2, [group.directsum([act_so2.irreps[i] for i in range(4)])] * 128
     )
     # in_type_so2 = nn.FieldType(
     #     act_so2, [group.directsum([act_so2.irreps[i] for i in range(3)])] * 32
     # )
     out_type_so2 = nn.FieldType(
-        act_so2, [group.directsum([act_so2.irreps[i] for i in range(4)])] * 48
+        act_so2, [group.directsum([act_so2.irreps[i] for i in range(4)])] * 128
     )
 
     model = R2Conv(
         in_type_so2,
         out_type_so2,
         kernel_size=3,
-        learnable_eq=False,
+        learnable_eq=True,
         stride=1,
         padding=1,
         bias=False,
@@ -58,10 +58,11 @@ if __name__ == "__main__":
             wait=WAIT, warmup=WARMUP, active=ACTIVE, repeat=REPEAT
         ),
         on_trace_ready=torch.profiler.tensorboard_trace_handler(
-            "/home/larsve/log/implicit_regular"
+            "/home/larsve/log/claude_learn_extra_large/"
         ),
         record_shapes=True,
         with_stack=True,
+        profile_memory=True,
     )
     prof.start()
 
