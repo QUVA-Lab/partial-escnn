@@ -432,6 +432,13 @@ class IrrepsMapFourierBLact(torch.nn.Module):
                 f = f.reshape(3, -1)
             return f, elements, sphere_data
 
+    @property
+    def generation(self) -> int:
+        """Monotonic counter bumped whenever the normalized Fourier
+        coefficients (and, consequently, all derived irrepsmap matrices)
+        are recomputed. Consumers can key their own caches on this value."""
+        return getattr(self, "_generation", 0)
+
     def get_fourier_transforms(
         self, psis: List[IrreducibleRepresentation]
     ) -> List[torch.Tensor]:
@@ -450,6 +457,10 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             # Remove cached maps
             self.c = {}
             self.psi_fts = {}
+            # Bump the generation counter so consumers (e.g. the batched
+            # basis sampler) can invalidate any of their own derived caches
+            # that depend on the Fourier coefficients.
+            self._generation = getattr(self, "_generation", 0) + 1
             # Compute normalized fts
             fts_in = self.activation.in_type(self.fts_in.view(1, -1))
             fts_out = self.activation(fts_in)

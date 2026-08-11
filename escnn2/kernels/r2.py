@@ -142,7 +142,11 @@ def kernels_O2_act_R2(
         kwargs["layer_id"] = layer_id
         kwargs["mapping_kwargs"] = mapping_kwargs
 
-    basis = SteerableKernelBasis(
+    _SteerableBasis = SteerableKernelBasis
+    if learnable:
+        from ..kernels.steerable_basis import BatchedLearnableSteerableKernelBasis as _SteerableBasis
+
+    basis = _SteerableBasis(
         CircularShellsBasis(
             maximum_frequency, radial_profile, filter=filter, axis=axis
         ),
