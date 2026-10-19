@@ -121,6 +121,10 @@ loss = task_loss + config.kl_div*kl_loss + config.kl_uniform*kl_uniform + config
 
 The alignment loss keeps the mode of $\lambda$ at the identity so the learnt degree of equivariance stays interpretable. To make it stable, `IrrepsMapFourierBLact` requests `use_identity_grid=True` (formerly `identity_grid`; `FTSoftmaxNormalisation` swallows unknown kwargs into `**grid_kwargs`, so the old name is not an error at the call site), which adds ~100 extra samples clustered near the identity; it also picks grid `type="thomson"` for 3D groups (with a doubled sample count to compensate for the non-uniform grid) and `"regular"` otherwise.
 
+### Point clouds (`escnn2/pointconv/`)
+
+`R2PointConv` / `R3PointConv` mirror escnn's point convolutions (PyTorch Geometric `MessagePassing`, same API) with `learnable_eq`/`layer_id`/`L`/`L_out` and an optional `out_coords=` for bipartite edges. The basis must be sampled at the edge offsets, which change every call, so it is never fed to the grid-keyed fused maps: instead a fixed **harmonic probe** (`SingleBlockBasisSampler.set_harmonic_probe`, `BlocksBasisSampler.expand_on_probe` / `compute_harmonics`) gives `filter(P) = Y(P) @ D`, and the messages are computed by `escnn2/pointconv/factorised.py` without per-edge filters (sparse CSR). `SingleBlockBasisSampler.forward(points, dynamic=True)` is the direct, uncached path (used by the per-edge reference). `FACTORISED_POINTCONV = False` switches to escnn's per-edge computation. Tests: `benchmarks/test_pointconv.py`; benchmark: `benchmarks/bench_pointconv.py`; network `networks/networks_point.py`; training `experiments/modelnet_points.py` (data in `data/modelnet/`, downloaded by PyTorch Geometric). See benchmarks/README.md section 10.
+
 ### Other subsystems
 
 - `escnn2/implicit_kernels/` — alternative kernel parameterisation by an equivariant MLP over coordinates (`ImplicitConv`, `ImplicitKernel`, `MLP`) instead of an analytic basis; also honours `learnable_eq`. Reached via `--implicit` in the experiment scripts.

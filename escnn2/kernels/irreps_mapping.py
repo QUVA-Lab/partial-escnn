@@ -63,7 +63,7 @@ def _grids_3d(group, n, n_theta, sphere=True, axes=True):
     gamma = torch.cat(
         [torch.linspace(0, 0.5 * np.pi, n // 2), torch.linspace(0.5 * np.pi, np.pi, n // 2)]
     )
-    gamma, phi = torch.meshgrid(phi, gamma)
+    gamma, phi = torch.meshgrid(phi, gamma, indexing="ij")
     x = torch.sin(gamma) * torch.cos(phi)
     y = torch.sin(gamma) * torch.sin(phi)
     z = torch.cos(gamma)
@@ -641,7 +641,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         j_basis: IrreducibleRepresentation,
         j_cg: IrreducibleRepresentation,
     ) -> Tuple[Optional[List[IrreducibleRepresentation]], Optional[torch.Tensor]]:
-        """
+        r"""
         Computes (or obtains the cached) bandlimited tensor product of ``j_basis``
         and ``j_cg`` and the matching columns of its change of basis -- the two
         ingredients :meth:`forward` needs to build the irrep mapping

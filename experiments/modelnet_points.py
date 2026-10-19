@@ -1,0 +1,231 @@
+"""ModelNet classification with steerable point convolutions and an optionally
+learnable degree of equivariance (escnn2.pointconv, networks/networks_point.py).
+
+    cd experiments
+    python modelnet_points.py -m disabled --dataset modelnet10 -g SO3 --learn_eq
+    python modelnet_points.py -m disabled --dataset modelnet10 -g SO3               # fixed SO(3)
+    python modelnet_points.py -m disabled -g SO3 --learn_eq --rot_train z --rot_test so3
+
+Data: PyTorch Geometric's ``ModelNet`` (meshes, downloaded and processed once into
+``--data_root``); every epoch samples ``--npoints`` points with normals from each
+mesh, after normalising it to the unit sphere. ``--rot_train`` / ``--rot_test`` rotate
+the clouds (none, about the z axis, or uniformly in SO(3)).
+
+Conventions as in medical_mnist2d.py: wandb (``-m disabled`` for local runs), the
+KL / alignment regularisers from experiments/util.py, ``--amp`` (bf16 by default:
+README section 8 found it reproduces fp32's learnt likelihoods), ``--save_stats``.
+"""
+
+import argparse
+import os
+import sys
+import time
+
+import numpy as np
+import torch
+import wandb
+from scipy.spatial.transform import Rotation
+
+sys.path.append("..")
+import torch_geometric.transforms as T  # noqa: E402
+from torch_geometric.datasets import ModelNet  # noqa: E402
+from torch_geometric.loader import DataLoader  # noqa: E402
+
+from networks.networks_point import SteerablePointNet  # noqa: E402
+from util import (  # noqa: E402
+    get_irrepsmaps,
+    get_kl_loss,
+    get_shift_loss,
+    log_learned_equivariance,
+    save_run_stats,
+    set_seed,
+)
+
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+
+class RandomRotation:
+    """Rotate ``pos`` and ``normal`` by a random rotation: about z, or uniform in SO(3)."""
+
+    def __init__(self, mode: str):
+        assert mode in ("none", "z", "so3")
+        self.mode = mode
+
+    def __call__(self, data):
+        if self.mode == "none":
+            return data
+        if self.mode == "z":
+            R = Rotation.from_euler("z", np.random.uniform(0, 2 * np.pi)).as_matrix()
+        else:
+            R = Rotation.random().as_matrix()
+        R = torch.as_tensor(R, dtype=data.pos.dtype)
+        data.pos = data.pos @ R.T
+        data.normal = data.normal @ R.T
+        return data
+
+
+def make_loaders(config):
+    name = "10" if config.dataset == "modelnet10" else "40"
+    root = os.path.join(config.data_root, f"ModelNet{name}")
+
+    def transform(rot):
+        return T.Compose([T.NormalizeScale(), T.SamplePoints(config.npoints, include_normals=True),
+                          RandomRotation(rot)])
+
+    train = ModelNet(root, name=name, train=True, transform=transform(config.rot_train))
+    kw = dict(num_workers=config.nr_workers, persistent_workers=config.nr_workers > 0)
+    # Always evaluate on aligned clouds too: comparing it with the rotated test set
+    # shows whether a model is invariant or exploits ModelNet's canonical alignment.
+    tests = {}
+    for rot in dict.fromkeys(["none", config.rot_test]):
+        tests[rot] = DataLoader(ModelNet(root, name=name, train=False, transform=transform(rot)),
+                                batch_size=config.batch_size, shuffle=False, **kw)
+    return (DataLoader(train, batch_size=config.batch_size, shuffle=True, drop_last=True, **kw),
+            tests, train.num_classes)
+
+
+def build_model(config, n_classes):
+    return SteerablePointNet(
+        group=config.group,
+        n_classes=n_classes,
+        channels=config.channels,
+        max_freq=config.max_freq,
+        learn_eq=config.learn_eq,
+        one_eq=config.one_eq,
+        L_in=config.L_in,
+        L_out=config.L_out,
+        normalise_basis=config.normalization,
+        iteration=config.iteration,
+    ).to(DEVICE)
+
+
+def forward(model, data):
+    data = data.to(DEVICE, non_blocking=True)
+    return model(data.pos, data.normal, data.batch, n_clouds=data.num_graphs), data.y
+
+
+def evaluate(model, loader, amp_dtype):
+    model.eval()
+    correct = total = 0
+    loss = 0.0
+    with torch.no_grad(), torch.autocast(DEVICE, dtype=amp_dtype or torch.float16, enabled=amp_dtype is not None):
+        for data in loader:
+            logits, y = forward(model, data)
+            loss += torch.nn.functional.cross_entropy(logits.float(), y, reduction="sum").item()
+            correct += (logits.argmax(-1) == y).sum().item()
+            total += y.numel()
+    model.train()
+    return loss / total, correct / total
+
+
+def train(config):
+    set_seed(config.iteration)
+    train_loader, test_loaders, n_classes = make_loaders(config)
+    model = build_model(config, n_classes)
+    print(f"Nr of model params: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
+    irrepmaps = get_irrepsmaps(model)
+
+    amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "off": None}[config.amp]
+    scaler = torch.amp.grad_scaler.GradScaler("cuda", enabled=config.amp == "fp16")
+    optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs)
+
+    stats = dict(amp=config.amp, epochs=[], iter_ms=[], data_wait_ms=[])
+    if DEVICE == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    best_acc = 0.0
+    for epoch in range(config.epochs):
+        model.train()
+        start = time.time()
+        run_loss = run_acc = run_kl = run_klu = run_shift = 0.0
+        i = 0  # also used after the loop
+        t_prev = time.perf_counter()
+        for i, data in enumerate(train_loader):
+            t_batch = time.perf_counter()
+            stats["data_wait_ms"].append((t_batch - t_prev) * 1e3)
+            with torch.autocast(DEVICE, dtype=amp_dtype or torch.float16, enabled=amp_dtype is not None):
+                logits, y = forward(model, data)
+                loss = torch.nn.functional.cross_entropy(logits.float(), y)
+                kl_loss, kl_uniform = get_kl_loss(irrepmaps)
+                shift_loss = get_shift_loss(irrepmaps)
+                total = (loss + config.alignment_loss * shift_loss
+                         + config.kl_div * kl_loss + config.kl_uniform * kl_uniform)
+            scaler.scale(total).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            optimizer.zero_grad(set_to_none=True)
+
+            run_loss += loss.item()
+            run_acc += (logits.argmax(-1) == y).float().mean().item()
+            run_kl += float(kl_loss)
+            run_klu += float(kl_uniform)
+            run_shift += float(shift_loss)
+            t_prev = time.perf_counter()
+            stats["iter_ms"].append((t_prev - t_batch) * 1e3)
+        scheduler.step()
+        n = i + 1
+        train_s = time.time() - start
+
+        results = {rot: evaluate(model, loader, amp_dtype) for rot, loader in test_loaders.items()}
+        test_loss, test_acc = results[config.rot_test]
+        best_acc = max(best_acc, test_acc)
+        stats["epochs"].append(dict(train_s=train_s, iters=n, train_loss=run_loss / n, train_acc=run_acc / n,
+                                    test_loss=test_loss, test_acc=test_acc,
+                                    **{f"test_acc_{rot}": acc for rot, (_, acc) in results.items()}))
+        print(f"Epoch {epoch}: train loss {run_loss / n:.4f} acc {run_acc / n:.4f} | test acc "
+              + ", ".join(f"{rot} {acc:.4f}" for rot, (_, acc) in results.items()) + f" | {train_s:.1f}s")
+        log = {"Train Loss": run_loss / n, "Train Accuracy": run_acc / n, "Test Loss": test_loss,
+               "Test Accuracy": test_acc, "max Test Accuracy": best_acc,
+               "Running KL-Divergence": run_kl / n, "Running KL-Divergence_uniform": run_klu / n,
+               "Running Shift loss": run_shift / n}
+        log.update({f"Test Accuracy ({rot})": acc for rot, (_, acc) in results.items()})
+        wandb.log(log, step=epoch + 1)
+        if irrepmaps and (epoch % 10 == 0 or epoch + 1 == config.epochs):
+            log_learned_equivariance(irrepmaps, epoch + 1, config, sphere=False)
+
+    if config.save_stats:
+        save_run_stats(config.save_stats, stats, irrepmaps, max_test_acc=best_acc)
+    return best_acc
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("-m", "--mode_wandb", default="online", help="wandb mode: online, offline, disabled")
+    p.add_argument("-p", "--project", default="modelnet_points")
+    p.add_argument("-g", "--group", default="SO3", choices=["SO3", "O3", "trivial"])
+    p.add_argument("--learn_eq", action="store_true", help="learn the degree of equivariance")
+    p.add_argument("--one_eq", action="store_true", help="one likelihood shared by all layers")
+    p.add_argument("--no_norm", action="store_false", dest="normalization",
+                   help="do not normalise the learnable bases")
+    p.add_argument("-L", "--L_in", type=int, default=2)
+    p.add_argument("-L_out", "--L_out", type=int, default=2)
+    p.add_argument("-kl", "--kl_div", type=float, default=1.0)
+    p.add_argument("-kl_U", "--kl_uniform", type=float, default=1.0)
+    p.add_argument("-align", "--alignment_loss", type=float, default=5.0)
+    p.add_argument("-c", "--channels", type=int, default=4)
+    p.add_argument("--max_freq", type=int, default=2)
+    p.add_argument("--epochs", type=int, default=50)
+    p.add_argument("--lr", type=float, default=1e-3)
+    p.add_argument("--batch_size", type=int, default=32)
+    p.add_argument("--nr_workers", type=int, default=8)
+    p.add_argument("-i", "--iterations", type=int, nargs="*", default=[0])
+    p.add_argument("--dataset", default="modelnet10", choices=["modelnet10", "modelnet40"])
+    p.add_argument("--data_root", default="../data/modelnet")
+    p.add_argument("--npoints", type=int, default=1024)
+    p.add_argument("--rot_train", default="none", choices=["none", "z", "so3"])
+    p.add_argument("--rot_test", default="so3", choices=["none", "z", "so3"])
+    p.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "off"])
+    p.add_argument("--save_stats", default=None,
+                   help="write timings, peak memory and the learnt likelihoods to this file")
+    args = p.parse_args()
+
+    for iteration in args.iterations:
+        config = dict(vars(args), iteration=iteration)
+        config["run_name"] = (f"{'Learnable ' if args.learn_eq else ''}{args.group} PointNet "
+                              f"on {args.dataset} (rot {args.rot_train}/{args.rot_test})")
+        with wandb.init(project=args.project, config=config, mode=args.mode_wandb, name=config["run_name"]):
+            train(wandb.config)
+
+
+if __name__ == "__main__":
+    main()

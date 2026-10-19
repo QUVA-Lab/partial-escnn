@@ -7,7 +7,7 @@ from escnn.nn.modules.basismanager import BasisManager
 
 from .basissampler_singleblock import block_basissampler
 
-from typing import Callable, Tuple, Dict, List, Iterable, Union
+from typing import Callable, Tuple, Dict, List, Iterable, Optional, Union
 from collections import defaultdict
 
 import torch
@@ -24,7 +24,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
         in_reprs: List[Representation],
         out_reprs: List[Representation],
         basis_generator: Callable[[Representation, Representation], KernelBasis],
-        basis_filter: Callable[[dict], bool] = None,
+        basis_filter: Optional[Callable[[dict], bool]] = None,
         recompute: bool = False,
     ):
         r"""
@@ -153,6 +153,40 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
             last_weight_position += total_weights
 
         self._dim = last_weight_position
+
+    def set_harmonic_probe(self, d: int):
+        """Prepare :meth:`expand_on_probe` / :meth:`compute_harmonics` (point
+        convolutions): collect the (harmonic, ring) channels the kept basis elements of
+        all blocks use, fix their order, and install the matching probe in every block.
+        Channels removed by the bandlimit or ``basis_filter`` are left out."""
+        blocks = [getattr(self, f"block_sampler_{io}") for io in self._representations_pairs]
+        channels = set()
+        for block in blocks:
+            channels |= set(block.harmonic_channels())
+        # Harmonics are computed with the basis of the block that has the most of them;
+        # all blocks of a layer share the rings, so the shapes agree.
+        self._harmonics_block = max(blocks, key=lambda b: len(b.basis.js))
+        # On the basis's own device: escnn caches kernel bases per gspace, so a basis
+        # may already have been moved (e.g. to CUDA) by another layer sharing it.
+        basis_tensors = list(self._harmonics_block.basis.buffers())
+        device = basis_tensors[0].device if basis_tensors else None
+        probe_points = torch.zeros(1, d, device=device)
+        dims = {j: tuple(h.shape[1:]) for j, h in
+                self._harmonics_block.basis.compute_harmonics(probe_points).items()}
+        missing = {j for j, _ in channels} - set(dims)
+        assert not missing, f"harmonics {missing} not provided by the reference block"
+        self._probe_channels = sorted(channels, key=lambda c: (list(dims).index(c[0]), c[1]))
+        self._probe_dims = dims
+        self._probe_rows = sum(dims[j][1] for j, _ in self._probe_channels)
+        for block in blocks:
+            block.set_harmonic_probe(self._probe_channels, dims, d)
+
+    def compute_harmonics(self, points: torch.Tensor) -> torch.Tensor:
+        """The probe channels' harmonics at ``points``, ``(p, H')`` -- the left factor
+        of the filter at ``points`` (see :meth:`expand_on_probe`). In fp32."""
+        with torch.autocast(device_type=points.device.type, enabled=False):
+            harm = self._harmonics_block.basis.compute_harmonics(points.float())
+            return torch.cat([harm[j][:, r, :] for j, r in self._probe_channels], dim=1)
 
     def normalize(self, points: torch.Tensor):
         """
@@ -283,7 +317,8 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
         return self._dim
 
     def _compute_out_block(
-        self, weights: torch.Tensor, input: torch.Tensor, points: torch.Tensor, io_pair
+        self, weights: torch.Tensor, input: torch.Tensor, points: torch.Tensor, io_pair,
+        dynamic: bool = False,
     ) -> torch.Tensor:
         # retrieve the basis
         block_sampler = getattr(self, f"block_sampler_{io_pair}")
@@ -301,7 +336,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
         )
 
         # expand the current subset of basis vectors and set the result in the appropriate place in the filter
-        _basis = block_sampler(points)
+        _basis = block_sampler(points, dynamic=dynamic)
         # p, o, i, k = _basis.shape
 
         # TODO: torch.einsum does not optimize the order of operations. Need to do this manually!
@@ -315,7 +350,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
         return _out
 
     def _contract_basis_block(
-        self, weights: torch.Tensor, points: torch.Tensor, io_pair
+        self, weights: torch.Tensor, block_basis: Callable, io_pair
     ) -> torch.Tensor:
         # retrieve the basis
         block_sampler = getattr(self, f"block_sampler_{io_pair}")
@@ -333,7 +368,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
         )
 
         # expand the current subset of basis vectors and set the result in the appropriate place in the filter
-        _basis = block_sampler(points)
+        _basis = block_basis(block_sampler)
         # p, o, i, k = _basis.shape
 
         _filter = torch.einsum(
@@ -357,19 +392,29 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
             the filter built
 
         """
+        return self._assemble(weights, points.shape[0], lambda block: block(points))
+
+    def expand_on_probe(self, weights: torch.Tensor) -> torch.Tensor:
+        """The filter expanded on the harmonic probe, ``(H', out, in)``: with ``Y`` the
+        harmonics at points ``P`` (:meth:`compute_harmonics`), the filter at ``P`` is
+        ``einsum("ph,hoi->poi", Y, expand_on_probe(weights))``. Requires
+        :meth:`set_harmonic_probe`."""
+        return self._assemble(weights, self._probe_rows, lambda block: block.sample_probe())
+
+    def _assemble(self, weights: torch.Tensor, S: int, block_basis: Callable) -> torch.Tensor:
+        """The filter ``(S, out, in)`` from every block's basis ``block_basis(block)``
+        (``(S, o, i, k)``) and the weights."""
         assert weights.shape[0] == self.dimension(), (
             weights.shape[0],
             self.dimension(),
         )
         assert len(weights.shape) == 1
 
-        S = points.shape[0]
-
         if self._uniform:
             # if there is only one block (i.e. one type of input field and one type of output field),
             # we can return the computed block immediately, instead of copying it inside a preallocated empty tensor
             io_pair = self._representations_pairs[0]
-            _filter = self._contract_basis_block(weights, points, io_pair)
+            _filter = self._contract_basis_block(weights, block_basis, io_pair)
             _filter = _filter.reshape(S, self._output_size, self._input_size)
 
         else:
@@ -386,7 +431,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
                 out_indices = getattr(self, f"out_indices_{io_pair}")
 
                 # expand the current subset of basis vectors and set the result in the appropriate place in the filter
-                expanded = self._contract_basis_block(weights, points, io_pair)
+                expanded = self._contract_basis_block(weights, block_basis, io_pair)
 
                 if _filter is None:
                     # build the tensor which will contain the filter
@@ -406,7 +451,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
                         in_indices[0] : in_indices[1],
                     ] = expanded.reshape(S, out_indices[2], in_indices[2])
                 else:
-                    out_indices, in_indices = torch.meshgrid([out_indices, in_indices])
+                    out_indices, in_indices = torch.meshgrid([out_indices, in_indices], indexing="ij")
                     in_indices = in_indices.reshape(-1)
                     out_indices = out_indices.reshape(-1)
                     _filter[
@@ -429,14 +474,17 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
         return _filter
 
     def _expand_filter_then_compute(
-        self, weights: torch.Tensor, input: torch.Tensor, points: torch.Tensor
+        self, weights: torch.Tensor, input: torch.Tensor, points: torch.Tensor,
+        dynamic: bool = False,
     ) -> torch.Tensor:
-        filter = self(weights, points)
+        filter = self._assemble(weights, points.shape[0],
+                                lambda block: block(points, dynamic=dynamic))
 
         return torch.einsum("poi,pi->po", filter, input)
 
     def _compute_then_expand_filter(
-        self, weights: torch.Tensor, input: torch.Tensor, points: torch.Tensor
+        self, weights: torch.Tensor, input: torch.Tensor, points: torch.Tensor,
+        dynamic: bool = False,
     ) -> torch.Tensor:
         S = input.shape[0]
         assert S > 0, S
@@ -447,7 +495,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
             io_pair = self._representations_pairs[0]
             in_repr = io_pair[0]
             _input = input.view(S, self._in_count[in_repr], self._in_sizes[in_repr])
-            return self._compute_out_block(weights, _input, points, io_pair).reshape(
+            return self._compute_out_block(weights, _input, points, io_pair, dynamic).reshape(
                 S, self._output_size
             )
 
@@ -473,7 +521,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
                     S, self._in_count[in_repr], self._in_sizes[in_repr]
                 )
                 # expand the current subset of basis vectors and set the result in the appropriate place in the filter
-                block_out = self._compute_out_block(weights, _input, points, io_pair)
+                block_out = self._compute_out_block(weights, _input, points, io_pair, dynamic)
 
                 if self._contiguous[io_pair]:
                     _out[:, out_indices[0] : out_indices[1]] += block_out.reshape(
@@ -490,6 +538,7 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
         input: torch.Tensor,
         points: torch.Tensor,
         conv_first: bool = True,
+        dynamic: bool = False,
     ) -> torch.Tensor:
         """
         Expands the basis with the learnable weights to generate the filter and use it to compute the messages along the
@@ -507,6 +556,9 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
             conv_first (bool, optional): perform convolution with the basis filters and, then, combine the responses
                                          with the learnable weights. This generally has computational benefits.
                                          (Default ``True``).
+            dynamic (bool, optional): the points change from call to call (edges of a point cloud): sample them
+                                      directly instead of through the grid-keyed fused maps (see
+                                      ``SingleBlockBasisSampler.forward``). (Default ``False``).
 
         Returns:
             the messages computed
@@ -520,9 +572,9 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
         assert input.shape[0] == points.shape[0]
 
         if conv_first:
-            return self._compute_then_expand_filter(weights, input, points)
+            return self._compute_then_expand_filter(weights, input, points, dynamic)
         else:
-            return self._expand_filter_then_compute(weights, input, points)
+            return self._expand_filter_then_compute(weights, input, points, dynamic)
 
     def __hash__(self):
         _hash = 0

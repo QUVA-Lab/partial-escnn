@@ -60,6 +60,7 @@ from util import (
     log_learned_equivariance,
     set_seed,
     RPPConv_L2,
+    save_run_stats,
 )
 
 # print(torch.backends.opt_einsum.enabled)
@@ -408,28 +409,7 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
             log_equivariance_error(model, config, test_loader)
     save_and_log_model(dict(config), model, optimizer)
     if SAVE_STATS:
-        save_run_stats(SAVE_STATS, stats, irrepmaps, max_test_acc, max_val_acc)
-
-
-def save_run_stats(path, stats, irrepmaps, max_test_acc, max_val_acc):
-    """Timings, memory and every layer's learnt likelihood, for comparing runs
-    (e.g. AMP vs fp32). The density is the normalised likelihood on the
-    irrepmap's own group grid (the softmax of A @ fts_in), in fp32."""
-    stats["peak_mem_mib"] = torch.cuda.max_memory_allocated() / 2**20
-    stats["max_test_acc"], stats["max_val_acc"] = max_test_acc, max_val_acc
-    likelihoods = {}
-    with torch.no_grad(), torch.autocast(device_type=DEVICE, enabled=False):
-        for im in irrepmaps:
-            act = im.activation
-            logits = act.A @ im.fts_in.float()
-            likelihoods[im.layer_id] = dict(
-                fts_in=im.fts_in.detach().float().cpu(),
-                fts_out=im.fts_out.detach().float().cpu(),
-                density=torch.softmax(logits, 0).cpu() * logits.numel(),
-                kl_uniform=float(im.kl_divergence(None)),
-            )
-    torch.save(dict(stats=stats, likelihoods=likelihoods), path)
-    print(f"saved run stats to {path}")
+        save_run_stats(SAVE_STATS, stats, irrepmaps, max_test_acc=max_test_acc, max_val_acc=max_val_acc)
 
 
 def load_checkpoint(model, model_name):

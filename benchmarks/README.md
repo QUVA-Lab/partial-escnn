@@ -764,3 +764,119 @@ An fp32 run skipping exactly those steps matches fp16 to TV 0.003 (and differs f
 plain fp32 by 0.012): again all of fp16's difference is the loss scaler, none of it
 precision. Recommendation unchanged: **bf16** for these experiments.
 
+
+---
+
+## 10. Point-cloud convolutions: `escnn2/pointconv`
+
+`escnn2.pointconv.R2PointConv` / `R3PointConv`: escnn's point convolutions
+(`escnn.nn.R2PointConv` / `R3PointConv`, same classes, arguments and methods; they
+subclass PyTorch Geometric's `MessagePassing`, `aggr="mean"`) with escnn2's
+`learnable_eq`, `layer_id`, `L`, `L_out`, `normalise_basis`, plus an optional
+`out_coords=` for edges into a different (e.g. down-sampled) set of nodes.
+Dependencies installed in the venv: `torch_geometric` 2.8.1, `torch_scatter`,
+`torch_cluster` (wheels for torch 2.5 + cu124).
+
+**Why it needed new machinery.** The filters are sampled at the edge offsets, which
+change every forward pass -- also for fixed equivariance. Everything escnn2 had cached
+or fused was keyed on a fixed sampling grid and would have been rebuilt on every call.
+And escnn evaluates the full basis at every edge (`E × O × I × K` values), which for
+a learnable degree of equivariance (~50× more basis elements than the equivariant
+basis) does not fit in memory beyond ~10k edges.
+
+**The harmonic probe.** The sampled basis is the harmonics at the points (Gaussian
+rings × spherical/circular harmonics, `basis.compute_harmonics`) followed by a chain
+of *linear* steps -- coefficients (Clebsch-Gordan / irrep maps), padding, change of
+basis, mask, normalisation. Feeding that chain an identity "probe" instead of sampled
+harmonics gives `basis(P) = Y(P) @ basis(probe)`, exactly (≤3e-7 for every group,
+fixed and learnable, `test_pointconv.py` test 1). The probe has a fixed identity, so
+the whole existing fusion stack (basis-level → direct-sum → coeff-level, budgets, fp32
+guards) applies to it unchanged; nothing is rebuilt across clouds (test 5).
+`(j, ring)` channels removed by the frequency cutoff / `basis_filter` are pruned
+(`H'`, from the basis attributes).
+
+**Factorised messages** (`escnn2/pointconv/factorised.py`). With
+`D = BlocksBasisSampler.expand_on_probe(weights)` (`H' × O × I`, independent of the
+points; cached in eval mode) and `Y` the harmonics at the edge offsets (`E × H'`):
+
+```
+y_i = mean_{e: j→i} Σ_h Y[e,h] D[h] x_j
+    A (O ≲ I):  Z = x @ D,  y = S @ Z      S[i, j·H'+h] = Σ_{e: j→i} Y[e,h]/deg(i)   (sparse CSR)
+    B (I < O):  P = Y ⊗ x[src],  y = (S_e @ P) @ D                                  (S_e[i,e] = 1/deg(i))
+```
+
+chosen by FLOP estimate; per-edge filters are never formed. The same code serves fixed
+and learnable layers, so the learnable overhead is building `D` (and the batched
+normalisation). `FACTORISED_POINTCONV = False` (in `rd_point_convolution.py`) runs
+escnn's per-edge computation through `propagate` instead -- bit-identical to escnn.
+
+**Correctness** (`benchmarks/test_pointconv.py`, all pass): probe identity (R3: SO(3),
+O(3); R2: SO(2), O(2), C8, D4; fixed and learnable); factorised vs per-edge reference for
+mean/add, both orders, bipartite, duplicate edges, self-loops, isolated targets, with
+gradients w.r.t. inputs, weights and `fts_in` (≤7e-7); parity with escnn's layers
+(≤1.3e-7 factorised, 0 via `propagate`); equivariance (≤8e-8 fixed and learnable at
+uniform λ; ~0.3 with a non-uniform λ, as it should); no rebuilds; AMP; layer ids shared
+with the grid convolutions (no λ collisions).
+
+**Speed** (`bench_pointconv.py`, one SO(3) layer between `channels` copies of the
+frequency-≤1 regular representation, k-NN graph, forward + backward):
+
+| ch | edges | escnn | escnn2 fixed | escnn2 learnable | learnable, escnn's per-edge way |
+|---|---|---|---|---|---|
+| 2 | 10k | 8.3 ms / 717 MiB | 6.7 ms / 75 MiB | 5.9 ms / 586 MiB | 285 ms / 42 GiB |
+| 8 | 100k | 64 ms / 7.0 GiB | 7.4 ms / 216 MiB | 6.7 ms / 723 MiB | out of memory |
+| 8 | 1M | 733 ms / 73 GiB | 14.3 ms / 4.9 GiB | 13.5 ms / 5.4 GiB | out of memory |
+
+Fixed equivariance is ~50× faster than escnn at 1M edges with 15× less memory, and the
+learnable layer costs the same as the fixed one.
+
+**Network and training.** `networks/networks_point.py::SteerablePointNet`
+(farthest-point-sampled centres + radius graphs, `escnn2/pointconv/graph_utils.py`;
+bipartite convolutions into the centres; `IIDBatchNorm1d` + `FourierELU`; a last
+convolution to invariant fields, mean pooling, MLP head; input fields a constant and the
+surface normal) and `experiments/modelnet_points.py` (conventions of
+`medical_mnist2d.py`; PyTorch Geometric's `ModelNet` with per-epoch point sampling;
+`--rot_train` / `--rot_test` none / z / so3; evaluates on aligned and rotated test sets).
+Edge offsets are divided by each level's radius and the filters use rings in [0, 1]: with
+escnn's grid-unit defaults (cutoff 3·r), small radii would leave the filters
+frequency ≤ 1.
+
+**ModelNet10 runs** (`modelnet_points.py`, 50 epochs, 1024 points, batch 32, bf16 unless
+noted, channels 4, `-L 2 -L_out 2`, KL 1 / 1, alignment 5; trained on aligned clouds
+unless noted; test accuracy at the last epoch on aligned and on SO(3)-rotated test clouds):
+
+| run | params | aligned | SO(3)-rotated | step | epoch | peak |
+|---|---|---|---|---|---|---|
+| fixed SO(3) | 30k | 0.796 | 0.735 | 26.2 ms | 3.6 s | 201 MiB |
+| learnable SO(3) | 556k | **0.921** | 0.176 | 25.7 ms | 3.6 s | 1257 MiB |
+| no equivariance (trivial) | 380k | 0.914 | 0.171 | 21.9 ms | 3.1 s | 284 MiB |
+| learnable SO(3), SO(3)-augmented training | 556k | 0.807 | **0.794** | 26.3 ms | 3.6 s | 1257 MiB |
+| learnable SO(3), fp32 | 556k | 0.922 | 0.192 | 25.1 ms | 3.5 s | 1398 MiB |
+
+* **On aligned data the learnable model drops rotation equivariance**: it matches the
+  non-equivariant baseline (0.921 vs 0.914 aligned) and, like it, fails on rotated clouds;
+  its likelihoods are nearly delta-shaped (TV 0.97 from uniform in every layer). ModelNet
+  is canonically aligned, so this is what a learnt degree of equivariance should do.
+* **With SO(3)-augmented training it stays (globally) invariant**: 0.807 / 0.794, the
+  best rotated accuracy of all runs (fixed SO(3): 0.735). The deeper layers stay near
+  uniform (TV 0.06, 0.03 from uniform), the first two break equivariance partially
+  (0.59, 0.51).
+* **Learnable costs the same as fixed per step** (25.7 vs 26.2 ms); the extra memory is
+  the learnable basis (556k vs 30k weights). bf16 vs fp32 learnt likelihoods: TV 0.002.
+* The fixed SO(3) network loses 6 points between aligned and rotated test clouds although
+  the architecture is invariant to 4.8e-4 (relative logit change under random rotations,
+  at initialisation; 8e-5 with a 200-point FourierELU grid instead of 40): the
+  grid-based non-linearity is the main approximation and its error grows with training.
+  Not investigated further.
+* **Flag -- the KL regulariser goes negative for peaked likelihoods.**
+  `IrrepsMapFourierBLact.kl_divergence(None)` returned −4 to −8.7 for the aligned runs'
+  layers (a KL divergence is ≥ 0). Its Fourier-domain estimate (bandlimited `fts_out`
+  from a least-squares fit to the softmax on a finite grid) breaks down when the
+  likelihood is close to a delta, so minimising it can *reward* further peaking instead
+  of pulling towards uniform. In the medical runs (section 8) the likelihoods stayed
+  moderate and the values were small and positive. A property of the existing
+  regulariser, not of the point convolutions; worth checking before relying on the KL
+  terms with strongly symmetry-breaking data.
+* Absolute accuracies are modest (small network, 50 epochs); the runs check that the
+  pipeline works and compare variants, not state of the art.
+

@@ -31,6 +31,14 @@ FUSE_DIRECT_SUM = True
 OUT_OF_PLACE_ASSEMBLY = True
 
 
+def _sample_from_harmonics(basis, harmonics):
+    """``basis.sample`` from precomputed harmonics, via escnn's own (in-place)
+    ``sample_harmonics``: the per-harmonic blocks concatenated in ``basis.js`` order."""
+    outs = basis.sample_harmonics(harmonics)
+    parts = [outs[j] for j in basis.js if basis.dim_harmonic(j) > 0]
+    return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+
+
 def _sample_kernel_basis(basis, points, harmonics=None):
     """Out-of-place equivalent of ``escnn.kernels.SteerableKernelBasis.sample``.
 
@@ -185,9 +193,20 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
         return basis.permute((3, 1, 2, 0))
 
     def _sample_basis(self, points: torch.Tensor) -> torch.Tensor:
-        """``self.basis.sample(points)``, assembled out of place when possible."""
-        if not (OUT_OF_PLACE_ASSEMBLY and isinstance(self.basis, SteerableKernelBasis)
-                and hasattr(self.basis, "_slices")):
+        """``self.basis.sample(points)``, assembled out of place when possible.
+
+        ``points`` may also be the harmonic probe key (see :meth:`set_harmonic_probe`),
+        in which case the probe stands in for the sampled harmonics.
+        """
+        key = getattr(self, "_probe_key", None)
+        probe = self._probe_harmonics() if key is not None and points is key else None
+        assemble = (OUT_OF_PLACE_ASSEMBLY and isinstance(self.basis, SteerableKernelBasis)
+                    and hasattr(self.basis, "_slices"))
+        if probe is not None:
+            if assemble:
+                return _sample_kernel_basis(self.basis, points, probe)
+            return _sample_from_harmonics(self.basis, probe)
+        if not assemble:
             return self.basis.sample(points)
         # The harmonics depend only on the points, which are the layer's fixed grid.
         cached = self._harmonics_cache
@@ -197,7 +216,75 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
             self._harmonics_cache = cached
         return _sample_kernel_basis(self.basis, points, cached[1])
 
-    def forward(self, points: torch.Tensor) -> torch.Tensor:
+    # ------------------------------------------------------------------------------
+    # Harmonic probe (point convolutions)
+    #
+    # For a point convolution the sampling points (the edge offsets) change every
+    # forward pass, so nothing keyed on a fixed grid -- the fused maps, the harmonics
+    # cache -- may be fed them. But everything after the harmonics is linear in them
+    # (coefficients, padding, change of basis, mask, normalisation), so with an
+    # identity "probe" in place of the sampled harmonics,
+    #
+    #     basis(P) = sum_h Y_h(P) * sample_probe()[h]      (Y: the harmonics at P)
+    #
+    # and the probe has a fixed identity, so the whole fusion stack applies to it
+    # unchanged. See escnn2/pointconv.
+    # ------------------------------------------------------------------------------
+
+    def harmonic_channels(self) -> Iterable[Tuple[Tuple, int]]:
+        """The (harmonic irrep j, ring index) channels any kept basis element uses."""
+        channels = set()
+        for i, attr in enumerate(self.basis):
+            if self._mask[i]:
+                channels.add((attr["j"], attr["radial_idx"]))
+        return channels
+
+    def set_harmonic_probe(self, channels, dims: Dict[Tuple, Tuple[int, int]], d: int):
+        """Install the probe for the global channel list ``channels``.
+
+        Args:
+            channels: ordered list of ``(j, ring)``; channel ``c`` occupies the probe
+                      rows ``offset_c : offset_c + dims[j][1]``.
+            dims: ``j -> (number of rings, dim of j)``, as in ``compute_harmonics``.
+            d: dimensionality of the base space.
+        """
+        n_rows = sum(dims[j][1] for j, _ in channels)
+        js = [j for j in self.basis.js if j in dims]
+        probes = {j: torch.zeros(n_rows, *dims[j]) for j in js}
+        row = 0
+        for j, r in channels:
+            dim_j = dims[j][1]
+            if j in probes:
+                probes[j][row:row + dim_j, r, :] = torch.eye(dim_j)
+            row += dim_j
+        self._probe_js = js
+        for k, j in enumerate(js):
+            self.register_buffer(f"_probe_{k}", probes[j], persistent=False)
+        # Stands in for the sampling points: provides the identity the fused maps are
+        # validated against, plus shape and device. Moves with .to() like the probes;
+        # a move rebuilds the fused maps once (they are built lazily per grid).
+        self.register_buffer("_probe_key", torch.zeros(n_rows, d), persistent=False)
+        self._invalidate_fused()
+
+    def _probe_harmonics(self) -> Dict[Tuple, torch.Tensor]:
+        return {j: getattr(self, f"_probe_{k}") for k, j in enumerate(self._probe_js)}
+
+    def sample_probe(self) -> torch.Tensor:
+        """The masked, normalised basis on the harmonic probe, ``(H', o, i, k)``."""
+        key = getattr(self, "_probe_key", None)
+        assert key is not None, "call set_harmonic_probe() first"
+        return self.forward(key)
+
+    def forward(self, points: torch.Tensor, dynamic: bool = False) -> torch.Tensor:
+        """The masked, normalised basis sampled on ``points``, ``(p, o, i, k)``.
+
+        Args:
+            points: ``(p, d)`` sampling points
+            dynamic: the points change from call to call (e.g. the edge offsets of a
+                     point convolution): sample them directly, without building or
+                     consulting any of the grid-keyed fused maps and caches, and with
+                     gradients through the harmonics if ``points`` requires them.
+        """
         # The basis is part of the likelihood path and is built in fp32 even under
         # torch.autocast (the convolution that consumes it still runs in half
         # precision). This also covers the lazy builds of the fused maps on the
@@ -205,7 +292,17 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
         # into constant maps used for the rest of training. See benchmarks/README.md,
         # "Precision and AMP".
         with torch.autocast(device_type=points.device.type, enabled=False):
+            if dynamic:
+                return self._sample_dynamic(points)
             return self._forward(points)
+
+    def _sample_dynamic(self, points: torch.Tensor) -> torch.Tensor:
+        if (OUT_OF_PLACE_ASSEMBLY and isinstance(self.basis, SteerableKernelBasis)
+                and hasattr(self.basis, "_slices")):
+            raw = _sample_kernel_basis(self.basis, points, self.basis.compute_harmonics(points))
+        else:
+            raw = self.basis.sample(points)
+        return self._mask_and_normalise(raw)
 
     def _forward(self, points: torch.Tensor) -> torch.Tensor:
         assert len(points.shape) == 2
@@ -341,7 +438,7 @@ _stored_filters = {}
 
 def block_basissampler(
     basis: SteerableKernelBasis,
-    basis_filter: Callable[[dict], bool] = None,
+    basis_filter: Optional[Callable[[dict], bool]] = None,
     recompute: bool = False,
 ) -> SingleBlockBasisSampler:
     r"""

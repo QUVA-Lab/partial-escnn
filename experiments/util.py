@@ -163,6 +163,30 @@ def get_shift_loss(irrepsmaps):
     return loss
 
 
+def save_run_stats(path, stats, irrepmaps, **summary):
+    """Write a run's timings and memory (``stats``, plus ``summary`` such as the best
+    accuracies) and every layer's learnt likelihood to ``path`` (torch.save), for
+    comparing runs, e.g. AMP vs fp32. The density is the normalised likelihood on the
+    irrepmap's own group grid (the softmax of A @ fts_in), in fp32."""
+    if torch.cuda.is_available():
+        stats["peak_mem_mib"] = torch.cuda.max_memory_allocated() / 2**20
+    stats.update(summary)
+    likelihoods = {}
+    with torch.no_grad():
+        for im in irrepmaps:
+            device_type = im.fts_in.device.type
+            with torch.autocast(device_type=device_type, enabled=False):
+                logits = im.activation.A @ im.fts_in.float()
+                likelihoods[im.layer_id] = dict(
+                    fts_in=im.fts_in.detach().float().cpu(),
+                    fts_out=im.fts_out.detach().float().cpu(),
+                    density=torch.softmax(logits, 0).cpu() * logits.numel(),
+                    kl_uniform=float(im.kl_divergence(None)),
+                )
+    torch.save(dict(stats=stats, likelihoods=likelihoods), path)
+    print(f"saved run stats to {path}")
+
+
 def get_irrepsmaps(model):
     irrepmaps = list(
         filter(lambda x: isinstance(x, IrrepsMapFourierBLact), model.modules())
