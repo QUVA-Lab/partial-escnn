@@ -505,21 +505,27 @@ Ordered by expected value:
    ~6 GEMMs + gathers each, forward and backward), part the two basis-level GEMVs
    over 142 MiB of `T` (memory-bound: `T` is read in forward and again in backward).
    It is a per-step constant of ~10 ms: 1.16× at batch 16, 1.05× at batch 64.
-2. **Fixed-cost syncs in escnn itself**, paid by fixed and learnable alike:
+2. **Wide layers: the weights×basis contraction** (section 9). For wide nets the
+   learnable overhead is dominated by that contraction's forward and basis-gradient,
+   in full-fp32 GEMMs. Options: run it in TF32 (it is part of the conv weight, not of
+   the likelihood path -- the conv itself already uses TF32), or under autocast let it
+   follow the trunk's precision (it already does: it sits outside the sampler); or
+   restructure the basis gradient as a contraction with `T` directly.
+3. **Fixed-cost syncs in escnn itself**, paid by fixed and learnable alike:
    `FieldDropout` syncs even at `p=0` (`escnn/nn/modules/dropout/field.py:152,155`) and
    `IIDBatchNorm3d` calls `torch.allclose` inside an `assert` every training step
    (`batchnormalization/iid.py:265,270`): ~30 device→host syncs per `cnn3d` step. Not
    patched because they live in the installed escnn; skipping a `p=0` dropout in the
    network definitions, or running with `python -O` (which strips the asserts), would
    remove most of them.
-3. **Basis-level vs direct-sum choice by cost, not only by budget.** Direct-sum is
+4. **Basis-level vs direct-sum choice by cost, not only by budget.** Direct-sum is
    within 1.25× of basis-level on 2D and equal on 3D at a fraction of the memory;
    `T` for one `so3_profile` layer is 309 MiB. A smaller `DEFAULT_BUDGET_BYTES`
    (e.g. 64 MiB) would cost little time and save a lot of memory on large models.
-4. **Share `T` / `W` across layers with identical structure.** Both depend only on the
+5. **Share `T` / `W` across layers with identical structure.** Both depend only on the
    basis structure (reprs, points, `L`), not on the irrepmap's values. Needs a careful
    cache key.
-5. **Build time.** Model construction is 6 s (`cnn2d`) / 36 s (`cnn3d`), mostly escnn's
+6. **Build time.** Model construction is 6 s (`cnn2d`) / 36 s (`cnn3d`), mostly escnn's
    own basis construction for the learnable path (fixed builds in 1-2 s). On top, the
    first training step builds the fused maps: 41 s in the 3D experiment of section 8
    (`-L_out 4`), ~18% of a 25-epoch run, mostly the coeff-level probes (~72k reference
@@ -671,3 +677,54 @@ layers are at TV 0.04-0.11 from uniform.
 
 Raw data: `--save_stats` files and `nvidia-smi` traces were kept in the session scratch
 directory; re-run with the command above to regenerate.
+
+---
+
+## 9. Larger convolutions: when does AMP pay off?
+
+`bench_amp_scaling.py`: the same 3D model as section 8 with `channels` (the script's
+`-c`) scaling the copies of every field type -- convolution FLOPs grow ~quadratically,
+the learnable-basis work does not. Full training step (task + KL + alignment, scaled
+backward, Adam), learnable layers; fixed equivariance in fp32 for reference; cuDNN
+defaults (fp32 convs may use TF32, as in the script).
+
+| ch | batch | params | fixed fp32 | learnable fp32 | fp16 | bf16 | speed-up fp16 / bf16 | peak mem fp32 → AMP |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 32 | 0.45M | 30.7 ms | 57.5 ms | 56.4 ms | 55.3 ms | 1.02× / 1.04× | 4.6 → 4.5 GiB |
+| 1 | 128 | 0.45M | 89.4 | 117.8 | 103.2 | 105.2 | 1.14× / 1.12× | 6.1 → 4.7 |
+| 4 | 32 | 6.8M | 91.3 | 123.3 | 102.9 | 101.4 | 1.20× / 1.22× | 6.8 → 5.4 |
+| 4 | 128 | 6.8M | 333.5 | 365.5 | 289.4 | 289.0 | 1.26× / 1.26× | 13.5 → 10.3 |
+| 8 | 32 | 27.3M | 212.0 | 265.9 | 182.8 | 180.0 | 1.45× / 1.48× | 9.7 → 7.7 |
+| 8 | 128 | 27.3M | 806.1 | 859.9 | 601.0 | 598.9 | 1.43× / 1.44× | 24.4 → 18.3 |
+| 16 | 32 | 109M | 514.6 | 648.8 | 375.9 | 374.2 | 1.73× / 1.73× | 16.4 → 13.1 |
+| 16 | 128 | 109M | 2025 | 2156 | 1315 | 1308 | 1.64× / 1.65× | 46.1 → 34.2 |
+
+* **AMP pays off once the convolutions dominate**: from ~1.0× at the experiments'
+  current size to ~1.7× at 16 channels, and up to 26% less memory (2% at the smallest size). fp16 and bf16 are
+  equally fast everywhere (within 2%), so bf16 -- which needs no loss scaling and
+  reproduces fp32's likelihoods (below) -- is the better choice.
+* **Learnable vs fixed, fp32**: the absolute overhead grows with width (+27 ms at
+  ch 1, +54 at ch 8, +134 at ch 16, batch 32) while staying a shrinking fraction at
+  larger batch (+6% at ch 16 / batch 128). Profiled at ch 8 / batch 32: the extra GPU
+  time is mostly `bmm` (~26 ms/step) -- the weights×basis contraction forward and its
+  backward w.r.t. the *basis*, which the fixed path never computes (it is needed only
+  for the likelihood coefficients) -- running as full-fp32 SIMT GEMMs, because PyTorch
+  leaves TF32 off for matmuls by default (it is on for convolutions); plus ~10 ms of
+  direct-sum gathers/scatters (`index_select` / `index_add`). See section 6.
+
+**Real run at `-c 8`** (`medical_mnist2d.py`, OrganMNIST3D, seed 1, otherwise as section 8):
+
+| | step | samples/s | epoch (train) | wall | peak alloc | GPU busy | power | test acc (best val) |
+|---|---|---|---|---|---|---|---|---|
+| fp32 | 270.3 ms | 118 | 9.66 s | 629 s | 9584 MiB | 80% | 285 W | 0.871 |
+| fp16 | 184.9 ms | 173 | 7.35 s | 545 s | 7641 MiB | 69% | 235 W | 0.880 |
+| bf16 | 183.5 ms | 174 | 7.26 s | 544 s | 7641 MiB | 70% | 235 W | 0.871 |
+
+At this width the step is GPU-bound (busy 80% of the time vs 43% at `-c 1`) and AMP
+cuts it by ~1.47×; wall time only by 13%, because build, evaluation and logging do not
+shrink. Learnt likelihoods: **bf16 vs fp32 TV 0.003** (same as at `-c 1`);
+**fp16 vs fp32 TV 0.011**, with the scaler again skipping steps 0, 1, 2, 30.
+An fp32 run skipping exactly those steps matches fp16 to TV 0.003 (and differs from
+plain fp32 by 0.012): again all of fp16's difference is the loss scaler, none of it
+precision. Recommendation unchanged: **bf16** for these experiments.
+
