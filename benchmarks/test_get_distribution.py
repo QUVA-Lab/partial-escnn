@@ -12,6 +12,7 @@ state_dict, and times the first call at the size the experiment scripts use.
 
 import sys
 import time
+from typing import List, cast
 
 import numpy as np
 import torch
@@ -30,18 +31,20 @@ def main():
         with torch.no_grad():
             im.fts_in.add_(0.5 * torch.randn_like(im.fts_in))
         im.get_fourier_transforms([])
+        irreps = cast(List, im.out_irreps)   # bl_irreps(L_out): a list of irrep ids
 
         n, n_theta = 30, 4
         imap._INV_FOURIER_CACHE.clear()
         t0 = time.perf_counter()
         f, el, data = im.get_distribution(n=n, sphere=True, n_theta=n_theta)
         t_fast = time.perf_counter() - t0
+        assert data is not None  # 3D group with sphere=True
 
         # reference: escnn's element-by-element construction on the very same grids
         fn3d, fn = im.__dict__["inv_fourier_fn3d"], im.__dict__["inv_fourier_fn"]
         t0 = time.perf_counter()
-        ref3d = InvFourier(im.act, irreps=im.out_irreps, channels=1, grid=fn3d.grid)
-        ref = InvFourier(im.act, irreps=im.out_irreps, channels=1, grid=fn.grid)
+        ref3d = InvFourier(im.act, irreps=irreps, channels=1, grid=fn3d.grid)
+        ref = InvFourier(im.act, irreps=irreps, channels=1, grid=fn.grid)
         t_slow = time.perf_counter() - t0
         x = ref.in_type(im.fts_out[None, :].detach().cpu())
         f_ref = ref(x).flatten().numpy().reshape(f.shape)
@@ -61,7 +64,7 @@ def main():
         flips = np.array([int(e[0]) for e in ev]) if name == "O3" else None
         rv = np.stack([np.asarray(e[1] if name == "O3" else e, dtype=np.float64) for e in ev])
         try:
-            sampling_matrix_so3(G, im.out_irreps, -rv, flips, check=fn3d.grid)
+            sampling_matrix_so3(G, irreps, -rv, flips, check=fn3d.grid)
             print(f"[FAIL] {name}: validation accepted a wrong sampling matrix")
             ok = False
         except ValueError:

@@ -43,16 +43,16 @@ def main():
     torch.manual_seed(0)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     cases = []
-    for name, gs, kw in [
-        ("O2", flipRot2dOnR2(-1), dict(L=4)),
-        ("SO2", rot2dOnR2(-1), dict(L=4)),
-        ("SO3", rot3dOnR3(), dict(L=2)),
+    for name, gs, L in [
+        ("O2", flipRot2dOnR2(-1), 4),
+        ("SO2", rot2dOnR2(-1), 4),
+        ("SO3", rot3dOnR3(), 2),
     ]:
         G = gs.fibergroup
-        irreps = G.bl_irreps(kw["L"])
-        grid_kw = dict(type="thomson", N=60) if name == "SO3" else dict(type="regular", N=16)
+        irreps = G.bl_irreps(L)
+        grid_type, grid_n = ("thomson", 60) if name == "SO3" else ("regular", 16)
         for idg in (False, True):
-            act = FTSoftmaxNormalisation(gs, 1, irreps, identity_grid=idg, **grid_kw).to(dev)
+            act = FTSoftmaxNormalisation(gs, 1, irreps, use_identity_grid=idg, type=grid_type, N=grid_n).to(dev)
             F = act.rho.size
             uniform = torch.zeros(1, 1, F, device=dev)
             uniform[0, 0, 0] = 1.0
@@ -61,7 +61,7 @@ def main():
             cases.append((f"{name} id_grid={idg} batched", act, torch.randn(3, 2, F, 2, 2, device=dev)))
         # different output bandlimit
         act = FTSoftmaxNormalisation(
-            gs, 1, irreps, out_irreps=G.bl_irreps(kw["L"] - 1), identity_grid=True, **grid_kw
+            gs, 1, irreps, out_irreps=G.bl_irreps(L - 1), use_identity_grid=True, type=grid_type, N=grid_n
         ).to(dev)
         cases.append((f"{name} L_out<L", act, torch.randn(1, 1, act.rho.size, device=dev)))
 
@@ -91,7 +91,7 @@ def main():
         ("SO3", rot3dOnR3(), 2, dict(type="thomson", N=60)),
     ]:
         irreps = gs.fibergroup.bl_irreps(L)
-        acts = [FTSoftmaxNormalisation(gs, 1, irreps, identity_grid=True, **grid_kw).to(dev)
+        acts = [FTSoftmaxNormalisation(gs, 1, irreps, use_identity_grid=True, **grid_kw).to(dev)
                 for _ in range(4)]
         assert len({a.batch_key() for a in acts}) == 1
         F = acts[0].rho.size
@@ -100,7 +100,7 @@ def main():
         used = [True, True, True, False]                        # last row unused by the loss
         for wname, (w_y, w_z, w_i) in weightings.items():
             def loss_of(ys, zs, idvs):
-                tot = 0
+                tot = torch.zeros((), device=dev)
                 for k, (y, z, idv) in enumerate(zip(ys, zs, idvs)):
                     if used[k]:
                         r = torch.randn(y.shape, generator=torch.Generator(device=dev).manual_seed(k), device=dev)
@@ -130,6 +130,7 @@ def main():
                 for l, a, b in zip(labels, [r[k] for r in ref], [nw[k] for nw in new]):
                     if a is None and b is None:
                         continue
+                    assert a is not None and b is not None, (name, k, l)
                     e = rel(a.detach(), b.detach())
                     worst = max(worst, e); n_cmp += 1
                     if e > 1e-5:

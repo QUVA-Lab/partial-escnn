@@ -2,13 +2,13 @@ from escnn.kernels import SteerableKernelBasis, EmptyBasisException
 from escnn.nn.modules.basismanager import BasisManager
 from escnn.nn.modules.basismanager.basisexpansion_singleblock import normalize_basis
 
-from typing import Callable, Dict, Iterable, Union, Tuple
+from typing import Callable, Dict, Iterable, Literal, Optional, Union, Tuple
 
 import torch
 import numpy as np
 
-from .fused_basis import build_fused_basis, collect_irrepmaps
-from .fused_directsum import build_fused_direct_sum
+from .fused_basis import FusedLinearBasis, build_fused_basis, collect_irrepmaps
+from .fused_directsum import FusedDirectSum, build_fused_direct_sum
 
 __all__ = ["SingleBlockBasisSampler", "block_basissampler"]
 
@@ -153,10 +153,12 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
         # Lazily-built constant linear map from the learnable Fourier coefficients
         # to the sampled basis; see escnn2/fused_basis.py. `None` means "not built
         # yet", `False` means "not applicable / too large, use the slow path".
-        self._fused = None
+        self._fused: Union[None, Literal[False], FusedLinearBasis] = None
         self._irrepmaps = collect_irrepmaps(self.basis)
-        self._harmonics_cache = None
-        self._fused_ds = None
+        # (points, harmonics sampled on them), see _sample_basis
+        self._harmonics_cache: Optional[Tuple[torch.Tensor, Dict[Tuple, torch.Tensor]]] = None
+        # Same None / False convention as _fused; see escnn2/fused_directsum.py.
+        self._fused_ds: Union[None, Literal[False], FusedDirectSum] = None
 
     def _sample_reference(self, points: torch.Tensor) -> torch.Tensor:
         """The original sampling path: rebuild the basis from its small blocks."""
@@ -232,14 +234,14 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
 
         return self._sample_reference(points)
 
-    def _build_fused(self, points: torch.Tensor):
+    def _build_fused(self, points: torch.Tensor) -> Union[Literal[False], FusedLinearBasis]:
         fused = build_fused_basis(
             lambda: self._sample_reference(points), self._irrepmaps, points
         )
         self._fused = fused if fused is not None else False
         return self._fused
 
-    def _direct_sum_fused(self, points: torch.Tensor):
+    def _direct_sum_fused(self, points: torch.Tensor) -> Optional[FusedDirectSum]:
         """The direct-sum-level fusion, built lazily; None if not applicable."""
         if not (FUSE_DIRECT_SUM and OUT_OF_PLACE_ASSEMBLY and _wes().FUSE_COEFF):
             return None
@@ -252,6 +254,7 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
         if (len(self._irrepmaps) == 1 and isinstance(self.basis, SteerableKernelBasis)
                 and hasattr(self.basis, "_slices")):
             self._sample_basis(points)  # populates the harmonics cache for `points`
+            assert self._harmonics_cache is not None
             harmonics = self._harmonics_cache[1]
             ds = build_fused_direct_sum(
                 self.basis, points, harmonics,

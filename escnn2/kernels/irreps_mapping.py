@@ -1,6 +1,6 @@
 from collections import defaultdict
 from functools import partial
-from typing import Dict, Iterable, List, Tuple, Union, Optional
+from typing import Any, Dict, Iterable, List, Tuple, Union, Optional
 
 import numpy as np
 import torch
@@ -15,12 +15,18 @@ from escnn.group import o2_group, so2_group
 import time
 
 
+# Irrepmaps whose normalised Fourier coefficients must be recomputed: set by the
+# backward hook on ``fts_in`` (see set_grad_flag), cleared by a refresh.
+_RECOMPUTE_FT: Dict["IrrepsMapFourierBLact", bool] = {}
+
+
 # Helper function to keep track of irrepmaps that have undergone backprop.
 def set_grad_flag(irrepsmap, _):
-    set_grad_flag.recompute_ft[irrepsmap] = True
+    _RECOMPUTE_FT[irrepsmap] = True
 
 
-set_grad_flag.recompute_ft = {}
+# The same dict, under the name existing code uses.
+set_grad_flag.recompute_ft = _RECOMPUTE_FT  # type: ignore[attr-defined]
 
 
 # InvFourier samplers used by get_distribution, shared by every irrepmap with the
@@ -97,7 +103,7 @@ def _grids_3d(group, n, n_theta, sphere=True, axes=True):
     for reflect in ((0, 1) if is_o3 else (0,)) if axes else ():
         for k in range(3):
             for angle in angles:
-                xyz = [0, 0, 0]
+                xyz: List[Any] = [0, 0, 0]
                 xyz[k] = angle
                 elems.append(group.element((reflect, tuple(xyz)) if is_o3 else tuple(xyz), param="XYZ"))
                 rv = np.zeros(3)
@@ -107,6 +113,18 @@ def _grids_3d(group, n, n_theta, sphere=True, axes=True):
     if axes:
         axes_grid = (elems, np.stack(rvs), np.array(flips) if is_o3 else None)
     return sphere_grid, axes_grid
+
+
+def _sphere_grid_3d(group, n, n_theta):
+    sphere, _ = _grids_3d(group, n, n_theta, axes=False)
+    assert sphere is not None
+    return sphere
+
+
+def _axes_grid_3d(group, n, n_theta):
+    _, axes = _grids_3d(group, n, n_theta, sphere=False)
+    assert axes is not None
+    return axes
 
 
 def _inv_fourier_3d(act, irreps, grid, rotvecs, flips, **kwargs):
@@ -214,12 +232,12 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # temp
         if "(3)" in str(self.group):
             self.grid_type = "thomson"
-            identity_grid = True
+            use_identity_grid = True
             # Compensate for not perfectly regular grid sampling.
             N *= 2
         else:
             self.grid_type = "regular"
-            identity_grid = True
+            use_identity_grid = True
 
         # Initialises Fourier-based softmax normalisation.
         self.N = N
@@ -229,7 +247,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             out_irreps=self.out_irreps,
             channels=1,
             type=self.grid_type,
-            identity_grid=identity_grid,
+            use_identity_grid=use_identity_grid,
             N=self.N,
         )
 
@@ -268,7 +286,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # updated. This will allow us to only recompute the normalized fourier
         # transform once forward pass.
         self.fts_in.register_hook(partial(set_grad_flag, self))
-        set_grad_flag.recompute_ft[self] = True
+        _RECOMPUTE_FT[self] = True
 
     # Cached instances of this class.
     _cached_instances = {}
@@ -320,7 +338,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
 
     def get_distribution(
         self, n: int = 100, sphere: bool = False, grad: bool = False, n_theta: int = 4
-    ) -> Tuple[np.array, np.array, Dict]:
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[Dict]]:
         """Obtains a sampled learnt likelihood distribution from Fourier
         coefficients. Generates a uniform grid of n rotations over each of the
         rotation axes (isolated) for 2D and 3D groups. Also allows generating
@@ -338,7 +356,8 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         Returns:
             f (np.array): sampled signal of shape [nr_rotation_axes, n] or [nr_rotation_axes, 2n]
             elements (np.array): corresponding rotation elements of sampled signal f.
-            sphere_dict (Dict): Dictionary containing sampled signal over Euler vectors.
+            sphere_dict (Dict or None): Dictionary containing sampled signal over Euler
+                vectors; None unless ``sphere`` is set and the group is 3D.
         """
         with torch.enable_grad() if grad else torch.no_grad():
             # Obtains inverse fourier transform function with same sampling if available.
@@ -358,7 +377,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
                         lambda: _inv_fourier_3d(
                             self.act,
                             self.out_irreps,
-                            *_grids_3d(self.group, n, n_theta, sphere=False)[1],
+                            *_axes_grid_3d(self.group, n, n_theta),
                             type=self.grid_type,
                             parametrization="XYZ",
                             N=n,
@@ -392,7 +411,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
                     lambda: _inv_fourier_3d(
                         self.act,
                         self.out_irreps,
-                        *_grids_3d(self.group, n, n_theta, axes=False)[0],
+                        *_sphere_grid_3d(self.group, n, n_theta),
                         type=self.grid_type,
                         parametrization="EV",
                         N=n,
@@ -476,7 +495,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # last computed inside torch.no_grad() (an eval pass, a normalisation probe)
         # the dirty flag was cleared along with it, so a subsequent training forward
         # would reuse a detached fts_out and never propagate a gradient to fts_in.
-        if set_grad_flag.recompute_ft[self] or self._dev != self.fts_in.device:
+        if _RECOMPUTE_FT[self] or self._dev != self.fts_in.device:
             return True
         fts_out = getattr(self, "fts_out", None)
         return (
@@ -505,7 +524,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         else:
             key = self.activation.batch_key()
             peers = [self] + [
-                im for im in set_grad_flag.recompute_ft
+                im for im in _RECOMPUTE_FT
                 if im is not self
                 and im.fts_in.device == self.fts_in.device
                 and im.fts_in.dtype == self.fts_in.dtype
@@ -530,7 +549,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
                 im.shift_loss = -im.activation.identity_val
             else:
                 im.shift_loss = torch.tensor(0)
-            set_grad_flag.recompute_ft[im] = False
+            _RECOMPUTE_FT[im] = False
             im._dev = im.fts_in.device
 
     def get_fourier_transforms(
@@ -621,19 +640,51 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         self,
         j_basis: IrreducibleRepresentation,
         j_cg: IrreducibleRepresentation,
-    ) -> Tuple[List[IrreducibleRepresentation], torch.tensor, torch.tensor]:
+    ) -> Tuple[Optional[List[IrreducibleRepresentation]], Optional[torch.Tensor]]:
         """
-        Computes (or obtains the cached) change of basis, change of basis inverse
-        and bandlimited tensor product from j_basis and j_cg.
+        Computes (or obtains the cached) bandlimited tensor product of ``j_basis``
+        and ``j_cg`` and the matching columns of its change of basis -- the two
+        ingredients :meth:`forward` needs to build the irrep mapping
+        :math:`c^{jJ}` between the pair.
+
+        In the Wigner-Eckart solution of the kernel constraint, ``j_basis`` is the
+        irrep :math:`j` labelling a steerable harmonic of the kernel basis, and
+        ``j_cg`` an irrep :math:`J` in the Clebsch-Gordan decomposition of the tensor
+        product of the layer's output and input irreps
+        (``group._tensor_product_irreps(m, n)`` in the Wigner-Eckart solvers). The
+        mapping between the two is a linear combination of the irreps
+        :math:`\psi \in j \otimes J`, weighted by the learnt likelihood's Fourier
+        coefficients on :math:`\psi`; only the irreps within the output bandlimit
+        ``L_out`` carry coefficients, so the tensor product is restricted to those
+        (see :meth:`get_bandlimited_tp`), together with the columns of the change of
+        basis :math:`j \otimes J \to \bigoplus_\psi \psi` that belong to them.
+
+        Results are cached per pair: the change of basis as the buffer
+        ``_change_of_basis_{key}``, the irreps in ``self.psis[key]``, and the
+        mapping's width (number of kept change-of-basis columns) in
+        ``self.dims[key]``, where ``key = f"{j_basis.id}{j_cg.id}"``. A pair whose
+        bandlimited tensor product is empty is recorded in ``self.empty_tensor_prod``
+        and gets a zero-width ``_empty_c_{key}`` buffer of shape
+        ``(0, j_basis.size, j_cg.size)``, which :meth:`forward` returns for it.
+        The (unrestricted) inverse change of basis is computed by
+        :meth:`get_bandlimited_tp` but not kept: :meth:`forward` only needs the
+        forward direction.
 
         Args:
-            - j_basis (IrreducibleRepresentation): irrep of the basis
-            - j_cg (IrreducibleRepresentation): irrep of the TODO
+            - j_basis (IrreducibleRepresentation): irrep :math:`j` of a steerable
+              harmonic of the kernel basis
+            - j_cg (IrreducibleRepresentation): irrep :math:`J` in the
+              Clebsch-Gordan decomposition of the output and input irreps' tensor
+              product
 
         Returns:
-            - psis (list[IrreducibleRepresentation]): list of irreps in tensor product
-            - change_basis (torch.tensor): change of basis
-            - w (torch.tensor)
+            - psis (list[IrreducibleRepresentation] or None): the irreps of
+              :math:`j \otimes J` within the bandlimit ``L_out``, in the order of
+              the change-of-basis columns; ``None`` if there are none
+            - change_basis (torch.Tensor or None): the change of basis of
+              :math:`j \otimes J` restricted to the columns of ``psis``, shape
+              ``(j_basis.size * j_cg.size, sum(psi.size for psi in psis))``;
+              ``None`` if the bandlimited tensor product is empty
         """
         key = f"{j_basis.id}{j_cg.id}"
         # Empty bandlimited tensor product.
@@ -711,17 +762,18 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             c_jj = getattr(self, f"_empty_c_{key}")
         # Return cashed irrepsmapping if it is already generated on the current parameter update
         elif (
-            not set_grad_flag.recompute_ft[self]
+            not _RECOMPUTE_FT[self]
             and self._dev == self.fts_in.device
             and key in self.c
         ):
             c_jj = self.c[key]
         else:
             # print(
-            #     not set_grad_flag.recompute_ft[self],
+            #     not _RECOMPUTE_FT[self],
             #     self._dev == self.fts_in.device,
             #     key in self.c,
             # )
+            assert change_basis is not None  # None only with psis None, handled above
             fts = self.get_fourier_transforms(psis)
 
             psi_ft_block = torch.block_diag(*fts)

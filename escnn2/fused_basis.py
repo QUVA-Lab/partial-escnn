@@ -41,7 +41,7 @@ from typing import List
 
 import torch
 
-from .kernels.irreps_mapping import IrrepsMapFourierBLact, set_grad_flag
+from .kernels.irreps_mapping import IrrepsMapFourierBLact, _RECOMPUTE_FT
 
 __all__ = ["FusedLinearBasis", "build_fused_basis", "collect_irrepmaps"]
 
@@ -86,12 +86,12 @@ def _inject_fts_out(irrepmap: IrrepsMapFourierBLact, vec: torch.Tensor):
     had = "fts_out" in buffers
     old_vec = buffers.get("fts_out", None)
     old_c, old_psi = irrepmap.c, irrepmap.psi_fts
-    old_flag = set_grad_flag.recompute_ft.get(irrepmap, True)
+    old_flag = _RECOMPUTE_FT.get(irrepmap, True)
     old_dev = irrepmap._dev
     try:
         buffers["fts_out"] = vec
         irrepmap.c, irrepmap.psi_fts = {}, {}
-        set_grad_flag.recompute_ft[irrepmap] = False
+        _RECOMPUTE_FT[irrepmap] = False
         irrepmap._dev = irrepmap.fts_in.device
         yield
     finally:
@@ -100,7 +100,7 @@ def _inject_fts_out(irrepmap: IrrepsMapFourierBLact, vec: torch.Tensor):
         else:
             buffers.pop("fts_out", None)
         irrepmap.c, irrepmap.psi_fts = old_c, old_psi
-        set_grad_flag.recompute_ft[irrepmap] = old_flag
+        _RECOMPUTE_FT[irrepmap] = old_flag
         irrepmap._dev = old_dev
 
 
@@ -205,6 +205,6 @@ def _build_fused_basis(sample_fn, irrepmaps, points, budget_bytes):
     # forward pass rebuilds it with autograd attached, instead of silently
     # dropping the gradient to `fts_in`.
     for im in irrepmaps:
-        set_grad_flag.recompute_ft[im] = True
+        _RECOMPUTE_FT[im] = True
 
     return FusedLinearBasis(columns, out_shape, sizes, out_dtype, points)

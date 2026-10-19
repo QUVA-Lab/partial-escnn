@@ -117,7 +117,7 @@ def build_fused_direct_sum(basis, points: torch.Tensor, harmonics: Dict[Tuple, t
 
 def _build(basis, points, harmonics, reference_fn, irrepmap):
     from .kernels.wignereckart_solver import _CoeffFusionMixin
-    from .kernels.irreps_mapping import set_grad_flag
+    from .kernels.irreps_mapping import _RECOMPUTE_FT
 
     subs = _distinct_pairs(basis)
     if not subs or not all(isinstance(s, _CoeffFusionMixin) for s in subs):
@@ -215,7 +215,7 @@ def _build(basis, points, harmonics, reference_fn, irrepmap):
     finally:
         torch.backends.cuda.matmul.allow_tf32 = tf32
     # Make the next real forward rebuild fts_out with autograd attached.
-    set_grad_flag.recompute_ft[irrepmap] = True
+    _RECOMPUTE_FT[irrepmap] = True
     scale = ref.abs().max().item()
     err = (got.to(ref.dtype) - ref).abs().max().item() / max(scale, 1e-12)
     if got.shape != ref.shape or err > 1e-5:

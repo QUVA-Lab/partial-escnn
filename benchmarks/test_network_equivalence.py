@@ -28,7 +28,7 @@ import escnn2.basissampler_singleblock as sbs
 import escnn2.kernels.fouriernonliniearity as fnl
 import escnn2.kernels.wignereckart_solver as wes
 from bench_network import NETS
-from escnn2.kernels.irreps_mapping import IrrepsMapFourierBLact, set_grad_flag
+from escnn2.kernels.irreps_mapping import IrrepsMapFourierBLact, _RECOMPUTE_FT
 
 torch.backends.cuda.matmul.allow_tf32 = False
 torch.backends.cudnn.allow_tf32 = False
@@ -51,7 +51,9 @@ def aux_losses(irrepmaps):
     """Same as experiments/util.py get_kl_loss + get_shift_loss (copied to avoid
     pulling in that module's wandb/plotting imports)."""
     by_id = {im.layer_id: im for im in irrepmaps}
-    kl, kl_u, shift = 0, 0, 0
+    # 0-dim tensors rather than ints, so the result is always a tensor (a 0-dim CPU
+    # tensor combines with CUDA tensors).
+    kl, kl_u, shift = torch.zeros(()), torch.zeros(()), torch.zeros(())
     for lid, im in by_id.items():
         if lid == 0 or (lid - 1) not in by_id:
             kl_u = kl_u + im.kl_divergence(None).squeeze() / len(by_id)
@@ -100,7 +102,7 @@ def check(net, steps, batch, tol, modes=(False, True), only=None, warmup=0):
     named = list(model.named_parameters())
     opt = torch.optim.SGD(model.parameters(), lr=0.01)
     for im in irrepmaps:
-        set_grad_flag.recompute_ft[im] = True
+        _RECOMPUTE_FT[im] = True
 
     # Lock-step: at every step both modes compute gradients from the *same*
     # parameters, then we step with the second mode's. Comparing free-running
@@ -110,21 +112,26 @@ def check(net, steps, batch, tol, modes=(False, True), only=None, warmup=0):
     # Conditioning control: how much does the *reference* move its own gradients
     # when its likelihoods are nudged by one part in 1e7 (i.e. float32 roundoff)?
     # These nets amplify roundoff ~1000x in backward, so that, not 1e-7, is the
-    # scale a correct reimplementation can be expected to agree to.
-    state0 = {k: v.clone() for k, v in model.state_dict().items()}
-    set_mode(modes[0], only)
-    g_a = fwd_bwd(model, irrepmaps, x, labels, named)[1]
-    opt.zero_grad(set_to_none=True)
-    with torch.no_grad():
-        for im in irrepmaps:
-            im.fts_in.mul_(1 + 1e-7)
-    g_b = fwd_bwd(model, irrepmaps, x, labels, named)[1]
-    opt.zero_grad(set_to_none=True)
-    model.load_state_dict(state0)
-    floor0 = 1e-3 * max(g.abs().max().item() for g in g_a.values() if g is not None)
-    sens = max(rel(g_a[n], g_b[n], floor0) for n in g_a if g_a[n] is not None)
-    tol = max(tol, 5 * sens)
+    # scale a correct reimplementation can be expected to agree to. Measured at
+    # every step from that step's parameters: the amplification grows once the
+    # optimizer has moved away from the initialisation (a step-0-only control made
+    # the cnn3d comparison flaky at step 1).
+    def sensitivity(state):
+        model.load_state_dict(state)
+        set_mode(modes[0], only)
+        opt.zero_grad(set_to_none=True)
+        g_a = fwd_bwd(model, irrepmaps, x, labels, named)[1]
+        opt.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            for im in irrepmaps:
+                im.fts_in.mul_(1 + 1e-7)
+        g_b = fwd_bwd(model, irrepmaps, x, labels, named)[1]
+        opt.zero_grad(set_to_none=True)
+        model.load_state_dict(state)
+        floor0 = 1e-3 * max(g.abs().max().item() for g in g_a.values() if g is not None)
+        return max(rel(g_a[n], g_b[n], floor0) for n in g_a if g_a[n] is not None)
 
+    sens = []  # per step
     ref, new = ([], []), ([], [])
     for _ in range(warmup):
         set_mode(True, only)
@@ -132,6 +139,7 @@ def check(net, steps, batch, tol, modes=(False, True), only=None, warmup=0):
         fwd_bwd(model, irrepmaps, x, labels, named)
     for _ in range(steps):
         state = {k: v.clone() for k, v in model.state_dict().items()}
+        sens.append(sensitivity(state))
         for mode, res in zip(modes, (ref, new)):
             model.load_state_dict(state)
             set_mode(mode, only)
@@ -145,17 +153,19 @@ def check(net, steps, batch, tol, modes=(False, True), only=None, warmup=0):
     worst, where, ok = 0.0, "", True
     fails = []
 
-    def upd(e, label):
+    tols = [max(tol, 5 * sv) for sv in sens]
+
+    def upd(e, label, step_tol):
         nonlocal worst, where, ok
         if e > worst:
             worst, where = e, label
-        if e > tol:
+        if e > step_tol:
             ok = False
             print(f"    [FAIL] {label}: rel err {e:.2e}")
             fails.append(label)
 
     for s in range(steps):
-        upd(rel(ref[0][s], new[0][s]), f"step {s} losses (task, kl, kl_u, shift)")
+        upd(rel(ref[0][s], new[0][s]), f"step {s} losses (task, kl, kl_u, shift)", tols[s])
         # Floor for analytically-zero gradients (e.g. a conv bias feeding a batch
         # norm gets ~1e-8 of roundoff): judge them against the step's overall scale.
         floor = 1e-3 * max(g.abs().max().item() for g in ref[1][s].values() if g is not None)
@@ -165,10 +175,11 @@ def check(net, steps, batch, tol, modes=(False, True), only=None, warmup=0):
                 ok = False
                 print(f"    [FAIL] step {s} grad {n}: None in one mode only")
             elif a is not None:
-                upd(rel(a, b, floor), f"step {s} grad {n} (|g|max {a.abs().max().item():.1e})")
+                upd(rel(a, b, floor), f"step {s} grad {n} (|g|max {a.abs().max().item():.1e})", tols[s])
     print(f"  [{'PASS' if ok else 'FAIL'}] {net}: {len(irrepmaps)} likelihoods, {steps} steps,"
-          f" worst rel err {worst:.2e}   (reference's own sensitivity to 1e-7: {sens:.1e},"
-          f" tol {tol:.1e})\n      worst at: {where}")
+          f" worst rel err {worst:.2e}   (reference's own sensitivity to 1e-7 per step: "
+          + ", ".join(f"{sv:.1e}" for sv in sens) + "; tol 5x that)"
+          f"\n      worst at: {where}")
     return ok
 
 

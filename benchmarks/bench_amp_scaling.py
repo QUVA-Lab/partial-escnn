@@ -18,6 +18,7 @@ import argparse
 import time
 
 import torch
+from torch.amp.grad_scaler import GradScaler
 from escnn import nn as enn
 
 import common  # noqa: F401  (sets up sys.path)
@@ -46,7 +47,7 @@ def build(channels, learn):
 def time_mode(model, ims, x, y, mode, iters, warmup):
     dtype = DTYPES[mode]
     opt = torch.optim.Adam(model.parameters(), lr=1e-4)
-    scaler = torch.amp.GradScaler("cuda", enabled=mode == "fp16")
+    scaler = GradScaler("cuda", enabled=mode == "fp16")
 
     def step():
         with torch.autocast("cuda", dtype=dtype or torch.float16, enabled=dtype is not None):

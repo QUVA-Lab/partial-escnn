@@ -77,7 +77,7 @@ R2Conv/R3Conv/Linear(learnable_eq=True, layer_id=…, L=…, L_out=…)   escnn2
 - Irrep pairs whose bandlimited tensor product is empty are recorded in `empty_tensor_prod` and short-circuit to a zero-width tensor. Callers must tolerate `shape[0] == 0`.
 - `kl_divergence(other)` implements the paper's regulariser against a previous layer's map (detached) or against uniform when `other is None`.
 - `get_distribution(...)` samples the learnt $\lambda$ per rotation axis (and optionally over the whole 3D group via Euler vectors) for visualisation.
-- **Caching / recompute protocol (easy to break):** a module-level `set_grad_flag.recompute_ft` dict plus a backward hook on `fts_in` marks an instance dirty. `get_fourier_transforms` only re-runs the (expensive) softmax normalisation and only clears the `self.c` / `self.psi_fts` caches when the flag is set or the device changed. Consequence: **the normalisation is refreshed once per parameter update, not once per forward pass**. In a forward-only loop (no `.backward()`, as in the timing loops in `2dtest.py`) $\lambda$ never refreshes — fine for benchmarking, wrong if you're measuring accuracy.
+- **Caching / recompute protocol (easy to break):** a module-level `_RECOMPUTE_FT` dict (also reachable under its old name `set_grad_flag.recompute_ft`) plus a backward hook on `fts_in` marks an instance dirty. `get_fourier_transforms` only re-runs the (expensive) softmax normalisation and only clears the `self.c` / `self.psi_fts` caches when the flag is set or the device changed. Consequence: **the normalisation is refreshed once per parameter update, not once per forward pass**. In a forward-only loop (no `.backward()`, as in the timing loops in `2dtest.py`) $\lambda$ never refreshes — fine for benchmarking, wrong if you're measuring accuracy.
 
 **`escnn2/kernels/wignereckart_solver.py`** — the solver, ~2800 lines of which only two classes are live:
 - `LearnableWignerEckartBasis` — for $G$ acting directly (e.g. O(2) on R²).
@@ -119,7 +119,7 @@ loss = task_loss + config.kl_div*kl_loss + config.kl_uniform*kl_uniform + config
 
 `get_kl_loss` pairs layers by `layer_id` and `layer_id - 1`, so **non-contiguous layer IDs silently fall back to the uniform prior**. Both loss helpers read state (`activation.z`, `fts_out`, `identity_val`) written during the forward pass — call them *after* the forward, never before. Corresponding CLI flags: `-L`, `-L_out`, `-kl`, `-kl_U`, `-align`, `--learn_eq`, `--one_eq`, `--no_norm`.
 
-The alignment loss keeps the mode of $\lambda$ at the identity so the learnt degree of equivariance stays interpretable. To make it stable, `IrrepsMapFourierBLact` requests `identity_grid=True`, which adds ~100 extra samples clustered near the identity; it also picks grid `type="thomson"` for 3D groups (with a doubled sample count to compensate for the non-uniform grid) and `"regular"` otherwise.
+The alignment loss keeps the mode of $\lambda$ at the identity so the learnt degree of equivariance stays interpretable. To make it stable, `IrrepsMapFourierBLact` requests `use_identity_grid=True` (formerly `identity_grid`; `FTSoftmaxNormalisation` swallows unknown kwargs into `**grid_kwargs`, so the old name is not an error at the call site), which adds ~100 extra samples clustered near the identity; it also picks grid `type="thomson"` for 3D groups (with a doubled sample count to compensate for the non-uniform grid) and `"regular"` otherwise.
 
 ### Other subsystems
 

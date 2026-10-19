@@ -16,7 +16,7 @@ from escnn import group, nn
 from escnn2 import gspaces
 from escnn2.r2convolution import R2Conv
 from escnn2.r3convolution import R3Conv
-from escnn2.kernels.irreps_mapping import IrrepsMapFourierBLact, set_grad_flag
+from escnn2.kernels.irreps_mapping import IrrepsMapFourierBLact, _RECOMPUTE_FT
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +136,7 @@ def set_deterministic_params(model, seed=0, fts_scale=0.5, weight_scale=0.1):
     # Mutating fts_in.data behind autograd's back does not fire the backward hook
     # that marks the Fourier normalisation dirty, so do it by hand.
     for irrepmap in get_irrepmaps(model):
-        set_grad_flag.recompute_ft[irrepmap] = True
+        _RECOMPUTE_FT[irrepmap] = True
 
     return model
 
@@ -161,4 +161,4 @@ def mark_dirty(irrepmaps):
     get_irrepsmaps() once outside the training loop.)
     """
     for irrepmap in irrepmaps:
-        set_grad_flag.recompute_ft[irrepmap] = True
+        _RECOMPUTE_FT[irrepmap] = True

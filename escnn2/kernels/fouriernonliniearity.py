@@ -8,7 +8,7 @@ from escnn.nn.modules.equivariant_module import EquivariantModule
 import torch
 import torch.nn.functional as F
 
-from typing import List, Tuple, Any
+from typing import List, Optional, Tuple, Any, cast
 
 import numpy as np
 from functools import partial
@@ -155,7 +155,8 @@ class _BatchedFTSoftmaxFn(torch.autograd.Function):
 
 
 def normalise_batched(acts: List["FTSoftmaxNormalisation"], xs: List[torch.Tensor],
-                      A_all: torch.Tensor = None, Ainv: torch.Tensor = None):
+                      A_all: Optional[torch.Tensor] = None,
+                      Ainv: Optional[torch.Tensor] = None) -> List[torch.Tensor]:
     """Normalise one coefficient vector per module in a single autograd node.
 
     All modules must share the grid layout (see :meth:`FTSoftmaxNormalisation.batch_key`).
@@ -177,7 +178,8 @@ def normalise_batched(acts: List["FTSoftmaxNormalisation"], xs: List[torch.Tenso
     # fp32 costs nothing. Autocast is a thread-local state that also governs the
     # backward pass, so the Function disables it in both directions itself.
     xs = [x.to(A_all.dtype) for x in xs]
-    res = _BatchedFTSoftmaxFn.apply(A_all, Ainv, a0.A.shape[0], a0.identiy_ind, *xs)
+    res = cast(Tuple[torch.Tensor, ...],
+               _BatchedFTSoftmaxFn.apply(A_all, Ainv, a0.A.shape[0], a0.identiy_ind, *xs))
     for i, act in enumerate(acts):
         act.z = res[n + i]
         act.identity_val = res[2 * n + i].view(1, 1)
@@ -197,8 +199,9 @@ def _build_kernel(G: Group, irrep: List[tuple]):
     return kernel
 
 
-def sampling_matrix_so3(G: Group, irreps: List, rotvecs: np.ndarray, flips: np.ndarray = None,
-                        check: List[GroupElement] = None) -> np.ndarray:
+def sampling_matrix_so3(G: Group, irreps: List, rotvecs: np.ndarray,
+                        flips: Optional[np.ndarray] = None,
+                        check: Optional[List[GroupElement]] = None) -> np.ndarray:
     r"""Rows ``rho(g) @ kernel`` of :class:`InvFourier`'s sampling matrix for many
     elements of SO(3) / O(3) at once, ``rho`` the band-limited spectral regular
     representation of ``irreps``.
@@ -226,7 +229,7 @@ def sampling_matrix_so3(G: Group, irreps: List, rotvecs: np.ndarray, flips: np.n
     from scipy.linalg import logm
 
     is_o3 = isinstance(G, O3)
-    rho = G.spectral_regular_representation(*irreps, name=None)
+    rho = G.spectral_regular_representation(*irreps)
     kernel = _build_kernel(G, irreps).reshape(-1, 1)
     v_all = rho.change_of_basis_inv @ kernel          # kernel in the irreps basis
     rotvecs = np.asarray(rotvecs, dtype=np.float64)
@@ -292,9 +295,9 @@ class InvFourier(EquivariantModule):
         gspace: GSpace,
         channels: int,
         irreps: List,
-        grid: List[GroupElement] = None,
+        grid: Optional[List[GroupElement]] = None,
         *grid_args,
-        sampling_matrix: np.ndarray = None,
+        sampling_matrix: Optional[np.ndarray] = None,
         **grid_kwargs
     ):
         assert isinstance(gspace, GSpace)
@@ -304,7 +307,7 @@ class InvFourier(EquivariantModule):
 
         G: Group = gspace.fibergroup
 
-        self.rho = G.spectral_regular_representation(*irreps, name=None)
+        self.rho = G.spectral_regular_representation(*irreps)
 
         self.in_type = FieldType(self.space, [self.rho] * channels)
         kernel = _build_kernel(G, irreps)
@@ -349,7 +352,7 @@ class FTSoftmaxNormalisation(EquivariantModule):
         irreps: List,
         *grid_args,
         out_irreps: List = None,
-        identity_grid: bool = False,
+        use_identity_grid: bool = False,
         **grid_kwargs
     ):
         r"""
@@ -394,7 +397,7 @@ class FTSoftmaxNormalisation(EquivariantModule):
             irreps (list): list of irreps' ids to construct the band-limited representation
             *grid_args: parameters used to construct the discretization grid
             out_irreps (list, optional): optionally, one can specify a different band-limiting in output
-            identity_grid (bool, default=False): determines if an additional grid is sampled around the identity element
+            use_identity_grid (bool, default=False): determines if an additional grid is sampled around the identity element
                                                 to ensure a more stable alignment loss.
             **grid_kwargs: keyword parameters used to construct the discretization grid
 
@@ -408,7 +411,7 @@ class FTSoftmaxNormalisation(EquivariantModule):
 
         G: Group = gspace.fibergroup
 
-        self.rho = G.spectral_regular_representation(*irreps, name=None)
+        self.rho = G.spectral_regular_representation(*irreps)
 
         self.in_type = FieldType(self.space, [self.rho] * channels)
 
@@ -439,7 +442,7 @@ class FTSoftmaxNormalisation(EquivariantModule):
             self.identiy_ind = 0
 
         # Samples an additional grid around the identity.
-        if identity_grid:
+        if use_identity_grid:
             if isinstance(G, (O3, SO3)):
                 identity_Q = G.identity.to("Q")
                 pre = None

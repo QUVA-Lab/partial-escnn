@@ -260,6 +260,7 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
             running_kl_uni,
         ) = (0, 0, 0, 0, 0)
         t_prev = time.perf_counter()
+        i = 0  # also used after the loop
         for i, (x, targets) in enumerate(train_loader):
             t_batch = time.perf_counter()
             stats["data_wait_ms"].append((t_batch - t_prev) * 1e3)

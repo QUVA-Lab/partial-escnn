@@ -38,6 +38,7 @@ import sys
 from collections import defaultdict
 
 import torch
+from torch.amp.grad_scaler import GradScaler
 
 import common  # noqa: F401  (sets up sys.path)
 import escnn2.basissampler_singleblock as sbs
@@ -46,7 +47,7 @@ import escnn2.kernels.fouriernonliniearity as fnl
 import escnn2.kernels.wignereckart_solver as wes
 import escnn2.rd_convolution as rdc
 from bench_network import NETS
-from escnn2.kernels.irreps_mapping import IrrepsMapFourierBLact, set_grad_flag
+from escnn2.kernels.irreps_mapping import IrrepsMapFourierBLact, _RECOMPUTE_FT
 from test_network_equivalence import aux_losses
 
 # The fp32 reference must be real fp32 (no TF32), and deterministic so that the
@@ -116,7 +117,7 @@ def finite(t):
 def force_refresh(irrepmaps):
     # load_state_dict writes fts_in in place without firing the dirty hook.
     for im in irrepmaps:
-        set_grad_flag.recompute_ft[im] = True
+        _RECOMPUTE_FT[im] = True
 
 
 def run_once(model, irrepmaps, x, labels, dtype=None, scaler=None):
@@ -293,7 +294,7 @@ def check_net(net, batch, train_steps, chk, norms):
         chk.info(f"[{norm} normalisation] fp32 reference dtypes", str(ref["rec"]))
         for name, dtype in DTYPES.items():
             model.load_state_dict(state0)
-            scaler = torch.amp.GradScaler("cuda") if dtype == torch.float16 else None
+            scaler = GradScaler("cuda") if dtype == torch.float16 else None
             r = run_once(model, irrepmaps, x, labels, dtype, scaler)
             print(f"  -- [{norm} normalisation] autocast {name}{' + GradScaler' if scaler else ''}")
             check_run(r, ref, chk)

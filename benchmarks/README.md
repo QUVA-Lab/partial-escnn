@@ -430,8 +430,10 @@ switches off a single level. Two things were needed to make it meaningful:
   within three steps (`--noise-floor`).
 * **A conditioning control.** These nets amplify roundoff ~1000× in backward:
   nudging the *reference's own* `fts_in` by one part in 1e7 moves its gradients by
-  5e-5 – 1.4e-4. The test measures this per net and passes when the fused-vs-reference
-  error is within 5× of it. Forward quantities agree to ~1e-7 throughout (`fts_out`,
+  5e-5 – 1.4e-4 at initialisation -- and by 3e-3 – 1e-2 for `cnn3d` after a single
+  optimizer step. The test measures this at every step, from that step's parameters,
+  and passes when the fused-vs-reference error is within 5× of it. (Measuring it only
+  at step 0 made the `cnn3d` comparison flaky at step 1, at the previous commit too.) Forward quantities agree to ~1e-7 throughout (`fts_out`,
   `z`, every layer's filter; logits 8e-7). With only the normalisation switched,
   the 2D nets agree to 1.7e-7.
 

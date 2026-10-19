@@ -9,6 +9,7 @@ from .irreps_mapping import (
     IrrepsMapFourierBL,
     IrrepsMapFourierBLact,
     set_grad_flag,
+    _RECOMPUTE_FT,
 )
 from ..fused_basis import _inject_fts_out
 from .. import basissampler_singleblock as _sbs  # OUT_OF_PLACE_ASSEMBLY switch
@@ -17,7 +18,7 @@ from escnn.group import *
 
 import torch
 
-from typing import Union, Tuple, Dict, Iterable, List
+from typing import TYPE_CHECKING, Optional, Union, Tuple, Dict, Iterable, List
 from collections import defaultdict
 from itertools import chain
 
@@ -65,6 +66,25 @@ class _CoeffFusionMixin:
     single contiguous *view* per harmonic instead of concatenating blocks -- that
     alone removes the per-block device-to-device copies.
     """
+
+    if TYPE_CHECKING:
+        # Provided by the host class (an IrrepBasis subclass); declared here only so
+        # that static type checkers can follow the mixin's use of them.
+        js: List[Tuple]
+        shape: Tuple[int, int]
+        in_irrep: IrreducibleRepresentation
+        out_irrep: IrreducibleRepresentation
+        _irrepmap: IrrepsMapFourierBLact
+
+        def dim_harmonic(self, j: Tuple) -> int: ...
+
+        def register_buffer(self, name: str, tensor: Optional[torch.Tensor],
+                            persistent: bool = True) -> None: ...
+
+    # Constant map and its layout, set by _build_coeff_fusion (None until built).
+    _coeff_map: Optional[torch.Tensor]
+    _coeff_shapes: Dict[Tuple[int, int], Tuple[int, int, Tuple[int, ...]]]
+    _coeff_groups: Dict[int, Tuple[int, int]]
 
     def _coeff_reference(self, idx_basis: int, idx_cg_j: int) -> torch.Tensor:
         raise NotImplementedError
@@ -121,7 +141,7 @@ class _CoeffFusionMixin:
 
         # Probing ran under no_grad; force the next real forward to rebuild fts_out
         # with autograd attached so the gradient to fts_in is not silently dropped.
-        set_grad_flag.recompute_ft[irrepmap] = True
+        _RECOMPUTE_FT[irrepmap] = True
 
         self.register_buffer("_coeff_map", M, persistent=False)
         self._coeff_shapes = shapes
@@ -129,13 +149,18 @@ class _CoeffFusionMixin:
         self._coeff_total = total
         self._coeff_flat_cache = None
 
-    def _ensure_coeff_fusion(self, device):
-        if getattr(self, "_coeff_map", None) is None or self._coeff_map.device != device:
+    def _ensure_coeff_fusion(self, device) -> torch.Tensor:
+        """The constant map on ``device``, built (or rebuilt) if needed."""
+        M = getattr(self, "_coeff_map", None)
+        if M is None or M.device != device:
             self._build_coeff_fusion(device)
+            M = self._coeff_map
+        assert M is not None
+        return M
 
     def _coeff_flat(self, device) -> torch.Tensor:
         """All coefficient blocks, flattened, as one contraction against fts_out."""
-        self._ensure_coeff_fusion(device)
+        M = self._ensure_coeff_fusion(device)
         irrepmap = self._irrepmap
         irrepmap.get_fourier_transforms([])
         fts_out = irrepmap.fts_out
@@ -147,7 +172,7 @@ class _CoeffFusionMixin:
         # fp32 even under autocast, like FusedLinearBasis: this is the likelihood
         # path, which the networks are very sensitive to (benchmarks/README.md).
         with torch.autocast(device_type=fts_out.device.type, enabled=False):
-            flat = self._coeff_map @ fts_out.reshape(-1).to(self._coeff_map.dtype)
+            flat = M @ fts_out.reshape(-1).to(M.dtype)
         self._coeff_flat_cache = (fts_out, flat)
         return flat
 
@@ -165,7 +190,9 @@ class _CoeffFusionMixin:
             # the correctly-shaped zero-width tensor.
             return self._coeff_reference(idx_basis, idx_cg_j)
         lo, hi, shape = entry[key]
-        return self._coeff_flat(self._coeff_map.device)[lo:hi].view(shape)
+        M = self._coeff_map
+        assert M is not None  # built together with _coeff_shapes
+        return self._coeff_flat(M.device)[lo:hi].view(shape)
 
     def _sample_harmonics_new(self, points: Dict[Tuple, torch.Tensor]) -> Dict[Tuple, torch.Tensor]:
         """``sample_harmonics(points)`` without an ``out`` buffer: returns each
