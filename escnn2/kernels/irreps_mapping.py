@@ -29,6 +29,59 @@ def set_grad_flag(irrepsmap, _):
 set_grad_flag.recompute_ft = _RECOMPUTE_FT  # type: ignore[attr-defined]
 
 
+# How IrrepsMapFourierBLact.kl_divergence estimates the KL divergence:
+#
+#   "auto" (default)  "quadrature" where the normalisation grid is not an exact
+#                     quadrature rule for the likelihood's band (SO(3), O(3): Thomson
+#                     grids), "legacy" where it is (SO(2), O(2), finite groups --
+#                     there the legacy estimate is the exact KL on that grid, so
+#                     results are unchanged).
+#   "legacy"          the original estimator for every group: reproduces runs made
+#                     before this option existed. For SO(3)/O(3) it is biased: it
+#                     depends on the (otherwise irrelevant) constant logit offset
+#                     fts_in[0], which the optimiser then drifts without bound, and
+#                     it goes negative for peaked likelihoods. See
+#                     benchmarks/README.md, section 11.
+#   "quadrature"      the fine-grid estimator for every group.
+#
+# The quadrature estimator is KL(p || q) = sum_g p_g log(p_g / q_g) over a fixed set
+# of KL_QUADRATURE_POINTS Haar-distributed group elements (seeded, shared by all
+# layers with the same group and bandlimit), with p_g, q_g the softmax of the logits
+# A_kl @ fts_in: a discrete KL, so non-negative, and independent of the logits'
+# constant offset, converging to the continuous KL as the number of points grows.
+KL_ESTIMATOR = "auto"
+KL_QUADRATURE_POINTS = 16384
+_KL_GRID_CACHE: Dict[Any, torch.Tensor] = {}
+
+
+def _kl_sampling_matrix(group, irreps, n_points: int, seed: int = 0) -> torch.Tensor:
+    """Rows ``rho(g) @ kernel`` (the logits' basis functions) at ``n_points``
+    Haar-distributed elements of ``group``, drawn with a fixed seed. Shared by every
+    irrepmap with the same group and band."""
+    key = (str(group), tuple(irreps), n_points, seed)
+    if key not in _KL_GRID_CACHE:
+        rng = np.random.default_rng(seed)
+        if isinstance(group, (SO3, O3)):
+            from scipy.spatial.transform import Rotation
+            rotvecs = Rotation.random(n_points, random_state=seed).as_rotvec()
+            flips = rng.integers(0, 2, n_points) if isinstance(group, O3) else None
+            elems = [group.element((int(f), v), param="EV") if flips is not None
+                     else group.element(v, param="EV")
+                     for f, v in zip(flips if flips is not None else [0] * n_points, rotvecs)]
+            A = sampling_matrix_so3(group, irreps, rotvecs, flips, check=elems)
+        else:
+            state = np.random.get_state()
+            np.random.seed(seed)
+            try:
+                elems = [group.sample() for _ in range(n_points)]
+            finally:
+                np.random.set_state(state)
+            act = gspaces.no_base_space(group)
+            A = InvFourier(act, channels=1, irreps=irreps, grid=elems).A.numpy()
+        _KL_GRID_CACHE[key] = torch.as_tensor(A, dtype=torch.get_default_dtype())
+    return _KL_GRID_CACHE[key]
+
+
 # InvFourier samplers used by get_distribution, shared by every irrepmap with the
 # same group, output bandlimit and grid. They hold only the constant matrix A, but
 # building one evaluates the representation at every grid element in Python --
@@ -286,6 +339,12 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # updated. This will allow us to only recompute the normalized fourier
         # transform once forward pass.
         self.fts_in.register_hook(partial(set_grad_flag, self))
+
+        # Is the normalisation grid an exact quadrature rule for the band (A^T A / N
+        # = I)? Then the legacy KL estimate is exact on it; see KL_ESTIMATOR.
+        A = self.activation.A
+        gram = A.T @ A / A.shape[0]
+        self._exact_grid = bool((gram - torch.eye(gram.shape[0])).abs().max() < 1e-4)
         _RECOMPUTE_FT[self] = True
 
     # Cached instances of this class.
@@ -295,7 +354,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         """ """
         return self.forward(j_basis, j_cg)
 
-    def kl_divergence(self, other: "IrrepsMapFourierBLact") -> torch.Tensor:
+    def kl_divergence(self, other: Optional["IrrepsMapFourierBLact"]) -> torch.Tensor:
         """
         Computes the KL-divergence between itself and another instance of
         IrrepsMapFourierBLact. The other (usually from a previous layer) is
@@ -311,9 +370,48 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # half precision: like the normalisation, the KL terms are part of the
         # likelihood path (see benchmarks/README.md, "Precision and AMP").
         with torch.autocast(device_type=self.fts_in.device.type, enabled=False):
-            return self._kl_divergence(other)
+            if self.kl_estimator() == "quadrature":
+                return self._kl_divergence_quadrature(other)
+            return self._kl_divergence_legacy(other)
 
-    def _kl_divergence(self, other: "IrrepsMapFourierBLact") -> torch.Tensor:
+    def kl_estimator(self) -> str:
+        """The estimator :meth:`kl_divergence` uses for this map (see ``KL_ESTIMATOR``)."""
+        if KL_ESTIMATOR == "auto":
+            return "legacy" if getattr(self, "_exact_grid", True) else "quadrature"
+        assert KL_ESTIMATOR in ("legacy", "quadrature"), KL_ESTIMATOR
+        return KL_ESTIMATOR
+
+    def _kl_logits(self, n_points: int) -> torch.Tensor:
+        """The likelihood's logits at the fixed KL quadrature points."""
+        A = _kl_sampling_matrix(self.group, self.in_irreps, n_points)
+        cached = getattr(self, "_kl_A", None)
+        if cached is None or cached.device != self.fts_in.device or cached.shape != A.shape:
+            # non-persistent buffer: follows .to(), stays out of state_dict
+            self.register_buffer("_kl_A", A.to(self.fts_in.device), persistent=False)
+        return self._kl_A @ self.fts_in.flatten().to(self._kl_A.dtype)
+
+    def _kl_divergence_quadrature(self, other: Optional["IrrepsMapFourierBLact"]) -> torch.Tensor:
+        """KL(p || q) as a discrete KL over KL_QUADRATURE_POINTS fixed Haar points.
+
+        ``p_g = softmax(logits)_g``: the likelihood's normalised density at the points
+        (uniform weights). Non-negative, independent of the logits' constant offset.
+        ``other`` (a previous layer) is treated as constant, as in the legacy version.
+        """
+        if other is not None and other.group != self.group:
+            return torch.tensor(0)
+        log_p = torch.log_softmax(self._kl_logits(KL_QUADRATURE_POINTS), 0)
+        if other is None:
+            log_q = torch.full_like(log_p, -float(np.log(log_p.numel())))
+        else:
+            with torch.no_grad():
+                log_q = torch.log_softmax(other._kl_logits(KL_QUADRATURE_POINTS), 0)
+        return (log_p.exp() * (log_p - log_q)).sum()
+
+    def _kl_divergence_legacy(self, other: Optional["IrrepsMapFourierBLact"]) -> torch.Tensor:
+        """The original estimator: <fts_out, fts_in> - z - <fts_out, q> + z_q, with
+        fts_out the least-squares fit of the density on the normalisation grid.
+        Exact on grids that are exact quadrature rules (2D groups); biased otherwise
+        (see KL_ESTIMATOR)."""
         p_ll = self.fts_in.flatten()
         p_distr = self.fts_out
         log_zp = self.activation.z

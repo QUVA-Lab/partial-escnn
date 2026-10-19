@@ -215,9 +215,14 @@ def main():
     p.add_argument("--rot_train", default="none", choices=["none", "z", "so3"])
     p.add_argument("--rot_test", default="so3", choices=["none", "z", "so3"])
     p.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "off"])
+    p.add_argument("--legacy_kl", action="store_true",
+                   help="use the original KL estimator for every group (reproduces runs made before the fix; biased for SO(3)/O(3): see benchmarks/README.md section 11). Default: fine-grid quadrature for SO(3)/O(3), original estimator (exact there) for 2D and finite groups")
     p.add_argument("--save_stats", default=None,
                    help="write timings, peak memory and the learnt likelihoods to this file")
     args = p.parse_args()
+    if args.legacy_kl:
+        import escnn2.kernels.irreps_mapping as irreps_mapping
+        irreps_mapping.KL_ESTIMATOR = "legacy"
 
     for iteration in args.iterations:
         config = dict(vars(args), iteration=iteration)

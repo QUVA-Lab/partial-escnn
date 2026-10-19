@@ -868,15 +868,105 @@ unless noted; test accuracy at the last epoch on aligned and on SO(3)-rotated te
   at initialisation; 8e-5 with a 200-point FourierELU grid instead of 40): the
   grid-based non-linearity is the main approximation and its error grows with training.
   Not investigated further.
-* **Flag -- the KL regulariser goes negative for peaked likelihoods.**
-  `IrrepsMapFourierBLact.kl_divergence(None)` returned −4 to −8.7 for the aligned runs'
-  layers (a KL divergence is ≥ 0). Its Fourier-domain estimate (bandlimited `fts_out`
-  from a least-squares fit to the softmax on a finite grid) breaks down when the
-  likelihood is close to a delta, so minimising it can *reward* further peaking instead
-  of pulling towards uniform. In the medical runs (section 8) the likelihoods stayed
-  moderate and the values were small and positive. A property of the existing
-  regulariser, not of the point convolutions; worth checking before relying on the KL
-  terms with strongly symmetry-breaking data.
+* **The KL regulariser went negative for these runs** (−4 to −8.7 for the aligned runs'
+  layers): investigated and fixed in section 11. The runs above used the legacy
+  estimator; with the fix the aligned-training likelihoods no longer collapse.
 * Absolute accuracies are modest (small network, 50 epochs); the runs check that the
   pipeline works and compare variants, not state of the art.
 
+
+---
+
+## 11. The KL regulariser: diagnosis and fix
+
+`IrrepsMapFourierBLact.kl_divergence` returned negative values (−4 to −8.7) for the
+ModelNet runs of section 10. A KL divergence is ≥ 0.
+
+**What the legacy estimator computes.** With logits `ℓ = A·fts_in` on the
+normalisation grid, density `p = exp(ℓ − z)` (mean 1 under the Haar measure) and
+`fts_out` the least-squares fit of `p` (`Ainv`), it returns
+`fts_out·fts_in − z − fts_out·q + z_q`, i.e. it assumes `fts_out·fts_in = ⟨p, ℓ⟩`. That
+holds when the grid is an exact quadrature rule for the band (`AᵀA/N = I`).
+
+**Where it is exact and where not** (`AᵀA/N` on each group's normalisation grid):
+
+| groups | grid | max \|AᵀA/N − I\| |
+|---|---|---|
+| SO(2), O(2), C_N, D_N (all L) | regular / all elements | ≤ 1e-7 |
+| SO(3), O(3) | Thomson, 71–661 points | 0.05 – 0.15 |
+
+On the 2D and finite groups the legacy estimate *is* the exact discrete KL on the grid
+(non-negative). On SO(3)/O(3) two things go wrong:
+
+1. **A runaway in a direction the likelihood does not depend on.** The trivial
+   coefficient `c₀ = fts_in[0]` is a constant offset of the logits; the softmax -- and
+   the true KL -- ignore it (it adds `c₀` to `⟨p, ℓ⟩` and to `z`). The estimate instead
+   contains `c₀·(fts_out[0] − 1)`, and the grid's least-squares `fts_out[0]` (the
+   likelihood's mean, exactly 1 in theory) is not 1: 0.54 for the peaked ModelNet layers,
+   0.73–1.06 for random moderate ones. Its gradient w.r.t. `c₀` is `fts_out[0] − 1`
+   (verified by autograd), constant in sign, nothing else in the loss depends on `c₀`,
+   and Adam normalises the step -- so `c₀` drifts at ~lr per step, without bound. In
+   every 3D run it went from 1 to 4.5 – 5.9 in 50 epochs (or down, 0.07, when the sign
+   flips) and drags the "KL" negative even for nearly uniform likelihoods.
+2. **Aliasing for peaked likelihoods.** 71 points for 35 coefficients (SO(3), L=2)
+   cannot resolve a near-delta: the least-squares `fts_out` aliases, `fts_out·fts_in`
+   underestimates `⟨p, ℓ⟩` (12 vs 21), and the estimate goes negative even with `c₀`
+   reset to 1.
+
+Against the continuous KL (Monte Carlo, 200k Haar samples), fts_in of a trained layer
+scaled from nearly uniform to peaked: legacy −0.06 / −1.8 / −8.7 where the truth is
+0.007 / 3.3 / 5.6.
+
+**Fix: a quadrature estimator** (`KL_ESTIMATOR` in `escnn2/kernels/irreps_mapping.py`).
+`KL(p‖q) = Σ_g p_g log(p_g/q_g)` over `KL_QUADRATURE_POINTS = 16384` fixed Haar points
+(seeded; sampling matrix built in one batched step by `sampling_matrix_so3`, shared by
+layers with the same group and band), `p_g` the softmax of the logits there. A discrete
+KL: non-negative, independent of `c₀` (value and gradient), and within ~5% of the
+continuous KL up to KL ≈ 7 (16384 points cap it at log 16384 = 9.7; 4096 points were
+not enough for the most peaked O(3) case). The previous layer's likelihood is treated as
+constant, as before.
+
+* `KL_ESTIMATOR = "auto"` (default): quadrature where the normalisation grid is not an
+  exact quadrature rule (SO(3), O(3)), legacy where it is (2D and finite groups) -- so 2D
+  results are **bit-identical** to before.
+* `KL_ESTIMATOR = "legacy"`: the original estimator everywhere, to reproduce earlier runs.
+  Command-line flag **`--legacy_kl`** in `medical_mnist2d.py` and `modelnet_points.py`
+  (recorded in the run config as `kl_estimator`).
+* `KL_ESTIMATOR = "quadrature"`: the new estimator everywhere.
+
+Test: `benchmarks/test_kl_divergence.py` (estimator choice, legacy flag reproduces the
+original values exactly, 2D unchanged, non-negativity and agreement with the continuous
+KL for the uniform prior and between layers, `c₀` invariance).
+
+**Cost.** None to speak of: normalisation + KL terms of 4 SO(3) layers forward+backward
+1.57 ms (quadrature) vs 1.89 ms (legacy) per step; the shared grid takes ~0.9 s to build
+once. Training steps unchanged (table below).
+
+**Effect on training** (paired runs, same seed / data order / initialisation; single
+seeds):
+
+| run | KL | accuracy | layers' TV from uniform | true KL to uniform | c₀ after training |
+|---|---|---|---|---|---|
+| ModelNet10, aligned training | legacy | aligned 0.921, rotated 0.176 | 0.97 (collapsed) | 4.7 – 5.6 | 5.8 – 5.9 |
+| | **quadrature** | aligned 0.926, rotated 0.191 | 0.06 – 0.11 | 0.01 – 0.04 | 0.81 – 0.91 |
+| ModelNet10, SO(3)-augmented | legacy | aligned 0.807, rotated 0.794 | 0.59, 0.51, 0.06, 0.03 | 0.92, 0.66, 0.01, 0.002 | 4.5 – 5.8 |
+| | **quadrature** | aligned 0.798, rotated **0.813** | 0.07, 0.06, 0.05, 0.02 | ≤ 0.014 | 0.79 – 0.90 |
+| OrganMNIST3D (SO(3), L 2 / L_out 4, bf16) | legacy | val 0.979, test 0.847 | 0.04 – 0.11 | 0.006 – 0.052 | 0.07 – 2.2 |
+| | **quadrature** | val 0.984, test 0.859 | 0.04 – 0.10 | 0.005 – 0.049 | 0.96 – 0.99 |
+
+* **The collapse of the likelihoods on aligned ModelNet was an artifact of the broken
+  regulariser** (which rewarded peaking): with the correct KL the model reaches the same
+  aligned accuracy with a likelihood close to uniform. Even this mild breaking is enough
+  to lose rotation robustness.
+* **On SO(3)-augmented data the spurious early-layer breaking disappears**: all layers
+  stay near uniform and rotated accuracy is slightly higher.
+* **OrganMNIST3D is essentially unchanged**: its likelihoods stay moderate, where the
+  legacy estimate was close to the truth (accuracy difference within seed noise).
+* Step times identical (OrganMNIST3D 57.8 vs 57.8 ms; ModelNet 25.7 vs 26.2 ms).
+
+**Not addressed.** The coarse SO(3)/O(3) normalisation grid also aliases `fts_out` -- the
+coefficients the *kernels* use -- for strongly peaked likelihoods (`fts_out[0]` = 0.54
+instead of 1 above). With the corrected KL the likelihoods stay moderate, where this is
+small, but a denser normalisation grid (it is `N = 2·dim` of the band-limited regular
+representation, 71 points for SO(3) at L=2) would be the principled fix. It changes the
+model's definition, so it was left alone.

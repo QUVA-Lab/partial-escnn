@@ -730,6 +730,7 @@ def create_config(args, iteration):
         rpp=args.RPP,
         conv_wd=args.conv_wd,
         basic_wd=args.basic_wd,
+        kl_estimator="legacy" if args.legacy_kl else "auto",
     )
     return config
 
@@ -954,6 +955,11 @@ if __name__ == "__main__":
         help="autocast precision for training (fp16 with loss scaling was the original behaviour)",
     )
     parser.add_argument(
+        "--legacy_kl",
+        action="store_true",
+        help="use the original KL estimator for every group (reproduces runs made before the fix; biased for SO(3)/O(3): see benchmarks/README.md section 11). Default: fine-grid quadrature for SO(3)/O(3), original estimator (exact there) for 2D and finite groups",
+    )
+    parser.add_argument(
         "--save_stats",
         type=str,
         default=None,
@@ -965,6 +971,9 @@ if __name__ == "__main__":
     USE_AMP = args.amp != "off"
     AMP_DTYPE = torch.bfloat16 if (DEVICE == "cpu" or args.amp == "bf16") else torch.float16
     SAVE_STATS = args.save_stats
+    if args.legacy_kl:
+        import escnn2.kernels.irreps_mapping as _irreps_mapping
+        _irreps_mapping.KL_ESTIMATOR = "legacy"
 
     for iteration in args.iterations:
         config = create_config(args, iteration)
