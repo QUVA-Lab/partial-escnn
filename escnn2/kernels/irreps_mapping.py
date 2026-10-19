@@ -10,7 +10,7 @@ from escnn.kernels.steerable_filters_basis import SteerableFiltersBasis
 from torch.nn.functional import normalize
 
 from . import fouriernonliniearity as _fnl
-from .fouriernonliniearity import FTSoftmaxNormalisation, InvFourier, normalise_batched
+from .fouriernonliniearity import FTSoftmaxNormalisation, InvFourier, normalise_batched, sampling_matrix_so3
 from escnn.group import o2_group, so2_group
 import time
 
@@ -34,6 +34,94 @@ def _shared_inv_fourier(key, build):
     if key not in _INV_FOURIER_CACHE:
         _INV_FOURIER_CACHE[key] = build()
     return _INV_FOURIER_CACHE[key]
+
+
+def _grids_3d(group, n, n_theta, sphere=True, axes=True):
+    """The two SO(3)/O(3) grids of ``get_distribution`` -- the sphere grid of
+    rotation vectors (identities first) and the per-axis grid -- each as
+    ``(elements, rotation vectors (N, 3), reflection flags (N,) or None)``; a grid
+    not asked for (``sphere`` / ``axes`` False) is returned as None.
+
+    The elements are created exactly as before (the plotting code uses them); the
+    rotation vectors are recorded alongside, so the sampling matrix needs no
+    ``element.to("EV")`` round trip (slow, and ill-conditioned at angle ~pi).
+    A single-axis "XYZ" Euler rotation by ``a`` is the rotation vector ``a * e_k``.
+    """
+    is_o3 = isinstance(group, O3)
+    # Ensure that pi exists.
+    angles = torch.cat(
+        [torch.linspace(0, np.pi, n // 2), torch.linspace(np.pi, 2 * np.pi, n // 2)]
+    )
+    # Generate grid over 3D unit vectors on the sphere: azimuthal and polar angles.
+    phi = angles.clone()
+    gamma = torch.cat(
+        [torch.linspace(0, 0.5 * np.pi, n // 2), torch.linspace(0.5 * np.pi, np.pi, n // 2)]
+    )
+    gamma, phi = torch.meshgrid(phi, gamma)
+    x = torch.sin(gamma) * torch.cos(phi)
+    y = torch.sin(gamma) * torch.sin(phi)
+    z = torch.cos(gamma)
+    vectors = torch.stack([x.flatten(), y.flatten(), z.flatten()], dim=1)
+
+    sphere_grid = axes_grid = None
+    zero = np.zeros(3)
+    elems, rvs, flips = [group.identity], [zero], [0]
+    if not sphere:
+        pass
+    elif not is_o3:
+        # Euler vectors using various rotations theta.
+        for theta in torch.linspace(np.pi / n_theta, np.pi, n_theta):
+            for vector in vectors:
+                v = theta * vector
+                elems.append(group.element(v, param="EV"))
+                rvs.append(v.numpy())
+                flips.append(0)
+    else:
+        # Reflection without rotation, then rotations over Euler vectors for both
+        # the non-reflective and the reflective domain.
+        elems.append(group.element((1, np.array([0, 0, 0])), param="EV"))
+        rvs.append(zero)
+        flips.append(1)
+        for reflect in (0, 1):
+            for theta in np.linspace(np.pi / 4, np.pi, n_theta):
+                for vector in vectors:
+                    v = theta * vector
+                    elems.append(group.element((reflect, v), param="EV"))
+                    rvs.append(np.asarray(v, dtype=np.float64))
+                    flips.append(reflect)
+    if sphere:
+        sphere_grid = (elems, np.stack(rvs).astype(np.float64), np.array(flips) if is_o3 else None)
+
+    # n angles over each rotation axis (for both domains in O(3)).
+    elems, rvs, flips = [], [], []
+    for reflect in ((0, 1) if is_o3 else (0,)) if axes else ():
+        for k in range(3):
+            for angle in angles:
+                xyz = [0, 0, 0]
+                xyz[k] = angle
+                elems.append(group.element((reflect, tuple(xyz)) if is_o3 else tuple(xyz), param="XYZ"))
+                rv = np.zeros(3)
+                rv[k] = float(angle)
+                rvs.append(rv)
+                flips.append(reflect)
+    if axes:
+        axes_grid = (elems, np.stack(rvs), np.array(flips) if is_o3 else None)
+    return sphere_grid, axes_grid
+
+
+def _inv_fourier_3d(act, irreps, grid, rotvecs, flips, **kwargs):
+    """InvFourier over an SO(3)/O(3) grid, with its sampling matrix built in one
+    batched step (``sampling_matrix_so3``, ~1 s for 40k elements instead of ~45 s).
+    Falls back to escnn's element-by-element construction if that is not applicable
+    or does not reproduce it."""
+    G = act.fibergroup
+    try:
+        A = sampling_matrix_so3(G, irreps, rotvecs, flips, check=grid)
+    except Exception as e:  # noqa: BLE001 -- any failure: use the reference path
+        import warnings
+        warnings.warn(f"escnn2: batched sampling matrix unavailable ({e}); using escnn's slow path")
+        A = None
+    return InvFourier(act, irreps=irreps, channels=1, grid=grid, sampling_matrix=A, **kwargs)
 
 
 # Stacked grid matrices for a batch of irrepmaps normalised together. The set of
@@ -254,134 +342,23 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         """
         with torch.enable_grad() if grad else torch.no_grad():
             # Obtains inverse fourier transform function with same sampling if available.
-            if hasattr(self, "inv_fourier_fn") and self.sampling_n == n:
-                invfourier_fn = getattr(self, "inv_fourier_fn")
+            if (
+                "inv_fourier_fn" in self.__dict__
+                and self.__dict__.get("sampling_n") == n
+                and self.__dict__.get("sampling_n_theta") == n_theta
+            ):
+                invfourier_fn = self.__dict__["inv_fourier_fn"]
             else:
                 grid = None
                 # For 3D groups.
                 if isinstance(self.group, (SO3, O3)):
-                    # Ensure that pi exists.
-                    angles = torch.cat(
-                        [
-                            torch.linspace(0, np.pi, n // 2),
-                            torch.linspace(np.pi, 2 * np.pi, n // 2),
-                        ]
-                    )
-
-                    # Generate grid over 3D unit vectors on the sphere.
-                    # Aziumutal angles
-                    phi = angles.clone()
-
-                    # Polar angles.
-                    gamma = torch.cat(
-                        [
-                            torch.linspace(0, 0.5 * np.pi, n // 2),
-                            torch.linspace(0.5 * np.pi, np.pi, n // 2),
-                        ]
-                    )
-
-                    gamma, phi = torch.meshgrid(phi, gamma)
-                    # Convert to Cartesian coordinates.
-                    x = torch.sin(gamma) * torch.cos(phi)
-                    y = torch.sin(gamma) * torch.sin(phi)
-                    z = torch.cos(gamma)
-
-                    # Create vectors.
-                    vectors = torch.stack(
-                        [x.flatten(), y.flatten(), z.flatten()], dim=1
-                    )
-                    # Ensure that the identity elements are part of the grid.
-                    grid_3d_ids = [self.group.identity]
-                    grid_3d = []
-                    if isinstance(self.group, SO3):
-                        # Generate Euler vectors using various rotations theta.
-                        for theta in torch.linspace(np.pi / n_theta, np.pi, n_theta):
-                            grid_3d.extend(
-                                self.group.element(theta * vector, param="EV")
-                                for vector in vectors
-                            )
-                        # Generate grid with n angles over each rotation axis.
-                        grid = (
-                            [
-                                self.group.element((angle, 0, 0), param="XYZ")
-                                for angle in angles
-                            ]
-                            + [
-                                self.group.element((0, angle, 0), param="XYZ")
-                                for angle in angles
-                            ]
-                            + [
-                                self.group.element((0, 0, angle), param="XYZ")
-                                for angle in angles
-                            ]
-                        )
-                    # O3 specific grid case
-                    else:
-                        # Add reflection without rotation to identity elements for visualization.
-                        grid_3d_ids += [
-                            self.group.element((1, np.array([0, 0, 0])), param="EV")
-                        ]
-                        # Generate grid of various rotations over Euler vectors
-                        # for both non-reflective and reflective domain.
-                        for reflect in (0, 1):
-                            for theta in np.linspace(np.pi / 4, np.pi, n_theta):
-                                grid_3d += [
-                                    self.group.element(
-                                        (reflect, theta * vector), param="EV"
-                                    )
-                                    for vector in vectors
-                                ]
-                        # Generate grid with n angles over each rotation axis for both
-                        # reflective and non-reflective domain.
-                        grid = (
-                            [
-                                self.group.element((0, (angle, 0, 0)), param="XYZ")
-                                for angle in angles
-                            ]
-                            + [
-                                self.group.element((0, (0, angle, 0)), param="XYZ")
-                                for angle in angles
-                            ]
-                            + [
-                                self.group.element((0, (0, 0, angle)), param="XYZ")
-                                for angle in angles
-                            ]
-                            + [
-                                self.group.element((1, (angle, 0, 0)), param="XYZ")
-                                for angle in angles
-                            ]
-                            + [
-                                self.group.element((1, (0, angle, 0)), param="XYZ")
-                                for angle in angles
-                            ]
-                            + [
-                                self.group.element((1, (0, 0, angle)), param="XYZ")
-                                for angle in angles
-                            ]
-                        )
-
-                    # Inverse Fourier function for the uniform sphere grid.
-                    self.inv_fourier_fn3d = _shared_inv_fourier(
-                        ("3d", str(self.group), tuple(self.out_irreps), n, n_theta),
-                        lambda: InvFourier(
-                            self.act,
-                            irreps=self.out_irreps,
-                            channels=1,
-                            grid=grid_3d_ids + grid_3d,
-                            type=self.grid_type,
-                            parametrization="EV",
-                            N=n,
-                        ),
-                    )
-
                     # Inv_fourier for the seperate rotation angles.
                     invfourier_fn = _shared_inv_fourier(
                         ("axes", str(self.group), tuple(self.out_irreps), n),
-                        lambda: InvFourier(
+                        lambda: _inv_fourier_3d(
                             self.act,
-                            irreps=self.out_irreps,
-                            channels=1,
-                            grid=grid,
+                            self.out_irreps,
+                            *_grids_3d(self.group, n, n_theta, sphere=False)[1],
                             type=self.grid_type,
                             parametrization="XYZ",
                             N=n,
@@ -399,12 +376,29 @@ class IrrepsMapFourierBLact(torch.nn.Module):
                         N=n,
                     )
 
-                self.inv_fourier_fn = invfourier_fn
-                self.sampling_n = n
+                self.__dict__["inv_fourier_fn"] = invfourier_fn   # not a submodule, see above
+                self.__dict__["sampling_n"] = n
+                self.__dict__["sampling_n_theta"] = n_theta
 
             ft_coeffs = invfourier_fn.in_type(self.fts_out[None, :].detach().cpu())
-            # Construct sampled likelihood over the sphere.
-            if hasattr(self, "inv_fourier_fn3d") and sphere:
+            # Construct sampled likelihood over the sphere. The sphere sampler (~40k
+            # elements for n=100) is only built when asked for. Kept out of the module
+            # tree (plain __dict__ entry, not a submodule): it holds only a constant
+            # sampling matrix (~27 MB for SO(3), L_out=4, n=100), which as a registered
+            # submodule went into every state_dict / checkpoint.
+            if sphere and isinstance(self.group, (SO3, O3)):
+                self.__dict__["inv_fourier_fn3d"] = _shared_inv_fourier(
+                    ("3d", str(self.group), tuple(self.out_irreps), n, n_theta),
+                    lambda: _inv_fourier_3d(
+                        self.act,
+                        self.out_irreps,
+                        *_grids_3d(self.group, n, n_theta, axes=False)[0],
+                        type=self.grid_type,
+                        parametrization="EV",
+                        N=n,
+                    ),
+                )
+            if "inv_fourier_fn3d" in self.__dict__ and sphere:
                 f_3d = self.inv_fourier_fn3d(ft_coeffs).flatten().numpy()
                 factor = len(f_3d) // (n**2 * n_theta)
                 grid_3d = self.inv_fourier_fn3d.grid[-(n**2) * n_theta * factor :]

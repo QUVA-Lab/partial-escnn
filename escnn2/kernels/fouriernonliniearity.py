@@ -197,6 +197,82 @@ def _build_kernel(G: Group, irrep: List[tuple]):
     return kernel
 
 
+def sampling_matrix_so3(G: Group, irreps: List, rotvecs: np.ndarray, flips: np.ndarray = None,
+                        check: List[GroupElement] = None) -> np.ndarray:
+    r"""Rows ``rho(g) @ kernel`` of :class:`InvFourier`'s sampling matrix for many
+    elements of SO(3) / O(3) at once, ``rho`` the band-limited spectral regular
+    representation of ``irreps``.
+
+    escnn evaluates a representation one element at a time in Python (Wigner-D via
+    lie_learn, a scipy block-diagonal per element): ~1 ms per element, i.e. ~45 s for
+    the 40k-element sphere grid of ``get_distribution``. Here every irrep ``psi`` is
+    evaluated for all elements with one batched matrix exponential,
+
+        psi(exp(v)) = expm(sum_k v_k J_k),   psi((f, v)) = psi((f, 0)) psi((0, v)),
+
+    where ``v`` is the rotation vector (escnn's "EV" parametrisation) and the
+    generators ``J_k`` are taken from escnn's own ``psi`` by a matrix logarithm at a
+    small angle (exact, unlike a finite difference). The result is compared with the
+    element-by-element escnn computation on ``check`` (a few grid elements); on any
+    disagreement a ``ValueError`` is raised so the caller can fall back.
+
+    Args:
+        G: ``SO3`` or ``O3``
+        irreps: irrep ids defining ``rho`` (as for :class:`InvFourier`)
+        rotvecs: ``(N, 3)`` rotation vectors
+        flips: ``(N,)`` 0/1 reflection flags, O(3) only
+        check: grid elements, in the same order, to validate against
+    """
+    from scipy.linalg import logm
+
+    is_o3 = isinstance(G, O3)
+    rho = G.spectral_regular_representation(*irreps, name=None)
+    kernel = _build_kernel(G, irreps).reshape(-1, 1)
+    v_all = rho.change_of_basis_inv @ kernel          # kernel in the irreps basis
+    rotvecs = np.asarray(rotvecs, dtype=np.float64)
+    N = rotvecs.shape[0]
+    flips = np.zeros(N, dtype=int) if flips is None else np.asarray(flips, dtype=int)
+    rv = torch.from_numpy(rotvecs)
+
+    def elem(f, v):
+        return G.element((int(f), np.asarray(v)), param="EV") if is_o3 else G.element(np.asarray(v), param="EV")
+
+    t = 0.1
+    cache, blocks, pos = {}, [], 0
+    for irr_id in rho.irreps:
+        psi = G.irrep(*irr_id)
+        d = psi.size
+        if irr_id not in cache:
+            J = []
+            for k in range(3):
+                e = np.zeros(3); e[k] = t
+                Lk = logm(psi(elem(0, e)))
+                J.append(np.real(Lk) / t)
+            J = torch.from_numpy(np.stack(J))                       # (3, d, d)
+            D = torch.linalg.matrix_exp(torch.einsum("nk,kij->nij", rv, J))   # (N, d, d)
+            if is_o3 and flips.any():
+                R = torch.from_numpy(psi(elem(1, np.zeros(3))))
+                D = torch.where(torch.from_numpy(flips.astype(bool))[:, None, None], R @ D, D)
+            cache[irr_id] = D
+        vb = torch.from_numpy(v_all[pos:pos + d])                  # (d, 1)
+        blocks.append((cache[irr_id] @ vb)[..., 0])                # (N, d)
+        pos += d
+    Y = torch.cat(blocks, dim=1).numpy()                           # (N, rho.size), irreps basis
+    A = Y @ rho.change_of_basis.T                                  # rows (rho(g) @ kernel)^T
+
+    if check:
+        idx = np.linspace(0, N - 1, min(len(check), 24)).astype(int)
+        ref = np.stack([(rho(check[i]) @ kernel)[:, 0] for i in idx])
+        err = np.abs(A[idx] - ref).max() / max(np.abs(ref).max(), 1e-12)
+        # The batched matrices agree with escnn to ~1e-12 given the same rotation
+        # vectors; inputs that went through a parametrisation round trip near angle pi
+        # can carry ~1e-7. Either is below the float32 the matrix is stored in, while a
+        # structural mistake shows up as O(1).
+        if not err < 1e-5:
+            raise ValueError(f"batched sampling matrix disagrees with escnn (rel err {err:.1e})")
+    return A
+
+
 class InvFourier(EquivariantModule):
     """Samples fourier coefficients using Inverse Fourier transform.
 
@@ -218,6 +294,7 @@ class InvFourier(EquivariantModule):
         irreps: List,
         grid: List[GroupElement] = None,
         *grid_args,
+        sampling_matrix: np.ndarray = None,
         **grid_kwargs
     ):
         assert isinstance(gspace, GSpace)
@@ -238,7 +315,12 @@ class InvFourier(EquivariantModule):
                 grid = G.grid(*grid_args, **grid_kwargs)
             except (NotImplementedError, AssertionError):
                 grid = G.elements
-        A = np.concatenate([self.rho(g) @ kernel for g in grid], axis=1).T
+        if sampling_matrix is None:
+            A = np.concatenate([self.rho(g) @ kernel for g in grid], axis=1).T
+        else:
+            # Precomputed rows rho(g) @ kernel for the grid (see sampling_matrix_so3).
+            A = sampling_matrix
+            assert A.shape == (len(grid), self.rho.size), (A.shape, len(grid), self.rho.size)
         self.register_buffer("A", torch.tensor(A, dtype=torch.get_default_dtype()))
         self.grid = grid
 

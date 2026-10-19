@@ -338,14 +338,45 @@ still runs in half precision), and the three builders disable autocast themselve
 `test_amp.py` gained a check that maps first built under fp16 autocast equal maps built
 in fp32 (they do, to ≤3e-8) and that no sampler falls back.
 
-### k. `get_distribution` built the same plotting grid once per layer
+### k. `get_distribution`: ~280 s → ~2.4 s per 3D run
 
 `IrrepsMapFourierBLact.get_distribution` (used by `log_learned_equivariance` in the
-experiment scripts) builds `InvFourier` samplers over a dense SO(3) grid, evaluating the
-representation at ~40k group elements in Python: ~23 s each, two per layer, i.e. ~280 s
-per 3D run -- more than the whole training. They depend only on the group, the output
-bandlimit and the grid, so they are now shared by all layers (`_INV_FOURIER_CACHE`):
-~47 s per run.
+experiment scripts to plot the learnt likelihoods) samples the likelihood on SO(3)/O(3)
+grids through `InvFourier`, whose sampling matrix has rows `rho(g) @ kernel` for every
+grid element -- 40,301 for the sphere grid at the scripts' `n=100`. Five problems:
+
+1. **escnn evaluates the representation one element at a time** in Python (Wigner-D via
+   lie_learn plus a scipy block-diagonal per element, ~1 ms each): 46.5 s of a 47.8 s
+   first call. `fouriernonliniearity.sampling_matrix_so3` builds the whole matrix in one
+   batched step: for each irrep, `psi(exp(v)) = expm(Σ_k v_k J_k)` with the generators
+   `J_k` taken from escnn's own `psi` by a matrix logarithm (exact), one batched
+   `torch.linalg.matrix_exp` over all elements, and `psi((f, v)) = psi((f, 0)) psi((0, v))`
+   for O(3). It is validated against escnn's element-by-element result on a sample of the
+   grid and falls back to the slow path (with a warning) on disagreement. The two agree
+   to ~1e-12 for the same rotation vectors; on the grids, to ≤6e-7 (float32 storage).
+2. **The rotation vectors were recovered by `element.to("EV")`** (2.2 s, and
+   ill-conditioned for rotations by ~π, which the grids contain). `_grids_3d` now records
+   them while creating the elements -- created exactly as before, since the plotting code
+   uses them.
+3. **One sampler per layer**, although all layers share group, bandlimit and grid; and
+   the 40k grid elements were rebuilt for every layer even when discarded. Now shared
+   (`_INV_FOURIER_CACHE`), and grids are only built on a cache miss.
+4. **The sphere sampler was built even for `sphere=False`** (the per-epoch calls); now
+   only when asked for. This also fixes `sphere=True` returning no sphere data when the
+   per-axis sampler had already been cached.
+5. **The samplers were registered submodules**, so their sampling matrices (27 MB for
+   SO(3), `L_out=4`, `n=100`; one copy per layer before sharing) went into every
+   `state_dict` and checkpoint once a distribution had been plotted (169 MB vs 36 MB
+   checkpoints for the section 8 model), and strict `load_state_dict` failed depending on
+   whether the saving/loading model had plotted yet. They are now plain attributes outside
+   the module tree. (The loaders in `eval_model.py` / `plot_r3_eq_error.py` use
+   `strict=False`, so old checkpoints with those keys still load.) Also: the per-layer
+   cache ignored `n_theta`; it is now part of the key.
+
+Per 3D run (6 SO(3) layers): ~280 s originally → 0.6 s for the per-axis plots plus 1.8 s
+the first time the sphere is plotted. A cached call is ~2.5 ms. Test:
+`test_get_distribution.py` (SO(3) and O(3) vs escnn's construction on the same grids,
+validation rejects a wrong matrix, nothing in `state_dict`, timing).
 
 ---
 
@@ -361,6 +392,7 @@ python test_numerics.py --save --reference   # regenerate goldens from the origi
 python test_normalisation.py         # fused/batched normalisation vs plain autograd
 python test_network_equivalence.py   # whole networks, real loss, several optimizer steps
 python test_amp.py                   # likelihood path stays fp32 under bf16/fp16 autocast
+python test_get_distribution.py      # batched likelihood sampling for plots vs escnn
 ```
 
 **`test_fused_equivalence.py`** is the decisive test. For the same model, parameters
@@ -454,6 +486,8 @@ oracle, so it generalises to 3D without hand-deriving axis conventions.
 | `test_normalisation.py` | fused / batched normalisation vs plain autograd |
 | `test_network_equivalence.py` | whole-network lock-step training equivalence with a conditioning control (`--only`, `--noise-floor`, `--warmup`, `--batch`) |
 | `test_amp.py` | fp32-ness and precision of the likelihood path under bf16/fp16 autocast, AMP training smoke test |
+| `test_get_distribution.py` | `get_distribution`'s batched SO(3)/O(3) sampling matrices vs escnn's element-by-element construction |
+| `bench_amp_scaling.py` | fp32 / fp16 / bf16 training-step time and memory vs network width and batch (3D) |
 | `../experiments/cnn_profile_claude.py` | flagged variant of `cnn_profile.py`: `-m {fused,coeff,original,fixed}`, `--compare`, `--no-trace`, and the layer geometry as CLI arguments |
 | `baseline.json`, `fused_v1.json`, `fused_v2.json` | raw measurements |
 
