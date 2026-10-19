@@ -11,6 +11,7 @@ from .irreps_mapping import (
     set_grad_flag,
 )
 from ..fused_basis import _inject_fts_out
+from .. import basissampler_singleblock as _sbs  # OUT_OF_PLACE_ASSEMBLY switch
 
 from escnn.group import *
 
@@ -76,6 +77,12 @@ class _CoeffFusionMixin:
 
     def _build_coeff_fusion(self, device):
         """Measure the constant map; populates ``_coeff_map`` and the index tables."""
+        # Full precision whatever the caller's autocast state: this map is constant
+        # for the rest of training.
+        with torch.autocast(device_type=torch.device(device).type, enabled=False):
+            self._build_coeff_fusion_fp32(device)
+
+    def _build_coeff_fusion_fp32(self, device):
         irrepmap = self._irrepmap
         if not hasattr(irrepmap, "fts_out"):
             irrepmap.get_fourier_transforms([])
@@ -137,7 +144,10 @@ class _CoeffFusionMixin:
         # carrying a grad_fn from an earlier iteration would reference a freed graph.
         if cached is not None and not torch.is_grad_enabled() and cached[0] is fts_out:
             return cached[1]
-        flat = self._coeff_map @ fts_out.reshape(-1).to(self._coeff_map.dtype)
+        # fp32 even under autocast, like FusedLinearBasis: this is the likelihood
+        # path, which the networks are very sensitive to (benchmarks/README.md).
+        with torch.autocast(device_type=fts_out.device.type, enabled=False):
+            flat = self._coeff_map @ fts_out.reshape(-1).to(self._coeff_map.dtype)
         self._coeff_flat_cache = (fts_out, flat)
         return flat
 
@@ -156,6 +166,30 @@ class _CoeffFusionMixin:
             return self._coeff_reference(idx_basis, idx_cg_j)
         lo, hi, shape = entry[key]
         return self._coeff_flat(self._coeff_map.device)[lo:hi].view(shape)
+
+    def _sample_harmonics_new(self, points: Dict[Tuple, torch.Tensor]) -> Dict[Tuple, torch.Tensor]:
+        """``sample_harmonics(points)`` without an ``out`` buffer: returns each
+        harmonic's einsum result reshaped to the output layout, instead of
+        accumulating it in place into a view of a zero tensor -- whose backward
+        (``CopySlices``) clones the tensor, once per harmonic per irrep pair."""
+        res = {}
+        for b_basis, j_basis in enumerate(self.js):
+            Ys = points[j_basis]
+            dim = self.dim_harmonic(j_basis)
+            group = self._coeff_group(b_basis, Ys.device) if dim else None
+            if group is None:
+                res[j_basis] = Ys.new_zeros((Ys.shape[0], dim, self.shape[0], self.shape[1]))
+                continue
+            # == einsum("lmno,qio->qlimn", coeff, Ys), written as one GEMM: einsum's
+            # CPU-side planning costs ~5x the matmul at these sizes, and this runs once
+            # per harmonic per distinct irrep pair, in both directions.
+            q, i, o = Ys.shape
+            m, n = self.out_irrep.size, self.in_irrep.size
+            prod = Ys.reshape(q * i, o) @ group.view(-1, o).t()          # (q*i, l*m*n)
+            res[j_basis] = (
+                prod.view(q, i, -1, m, n).transpose(1, 2).reshape(q, dim, self.shape[0], self.shape[1])
+            )
+        return res
 
     def _coeff_group(self, idx_basis: int, device):
         """Contiguous view of every block for one basis harmonic, or None if empty."""
@@ -342,6 +376,8 @@ class LearnableWignerEckartBasis(_CoeffFusionMixin, IrrepBasis):
     def sample_harmonics(
         self, points: Dict[Tuple, torch.Tensor], out: Dict[Tuple, torch.Tensor] = None
     ) -> Dict[Tuple, torch.Tensor]:
+        if out is None and _sbs.OUT_OF_PLACE_ASSEMBLY:
+            return self._sample_harmonics_new(points)
         if out is None:
             out = {
                 j: torch.zeros(
@@ -984,6 +1020,8 @@ class LearnableRestrictedWignerEckartBasis(_CoeffFusionMixin, IrrepBasis):
     def sample_harmonics(
         self, points: Dict[Tuple, torch.Tensor], out: Dict[Tuple, torch.Tensor] = None
     ) -> Dict[Tuple, torch.Tensor]:
+        if out is None and _sbs.OUT_OF_PLACE_ASSEMBLY:
+            return self._sample_harmonics_new(points)
         if out is None:
             out = {
                 j_star: torch.zeros(

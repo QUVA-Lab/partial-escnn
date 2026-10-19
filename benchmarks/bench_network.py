@@ -24,9 +24,10 @@ torch.set_float32_matmul_precision("high")
 
 # The two fusion levels are independent switches, so measure them separately.
 MODES = {
-    "original":    dict(basis=False, coeff=False),
-    "coeff-fused": dict(basis=False, coeff=True),
-    "both-fused":  dict(basis=True, coeff=True),
+    "original":    dict(basis=False, coeff=False, ds=False, assembly=False),
+    "coeff-fused": dict(basis=False, coeff=True, ds=False, assembly=True),
+    "direct-sum":  dict(basis=False, coeff=True, ds=True, assembly=True),
+    "both-fused":  dict(basis=True, coeff=True, ds=True, assembly=True),
 }
 
 # Each entry is (builder, input shape). `iteration` shifts every layer_id by
@@ -61,23 +62,33 @@ _ITER = [10]  # monotonically increasing, unique per build in this process
 
 
 def fused_stats(model):
-    total, n_fused, n_skipped = 0, 0, 0
+    """(#basis-level maps, #samplers without one, bytes of basis-level maps,
+    #direct-sum fusions among the latter, their bytes)."""
+    total, n_fused, n_skipped, n_ds, ds_bytes = 0, 0, 0, 0, 0
     for m in model.modules():
         if isinstance(m, sbs.SingleBlockBasisSampler):
             f = getattr(m, "_fused", None)
             if f is False or f is None:
                 if m._irrepmaps:
                     n_skipped += 1
+                    ds = getattr(m, "_fused_ds", None)
+                    if ds not in (None, False):
+                        n_ds += 1
+                        ds_bytes += ds.nbytes
             else:
                 n_fused += 1
                 total += f.nbytes
-    return n_fused, n_skipped, total
+    return n_fused, n_skipped, total, n_ds, ds_bytes
 
 
-def run(net, learn, iters, warmup, mode="both-fused"):
+def run(net, learn, iters, warmup, mode="both-fused", batch=None):
     sbs.FUSE_LEARNABLE_BASIS = MODES[mode]["basis"]
     wes.FUSE_COEFF = MODES[mode]["coeff"]
+    sbs.FUSE_DIRECT_SUM = MODES[mode]["ds"]
+    sbs.OUT_OF_PLACE_ASSEMBLY = MODES[mode]["assembly"]
     builder, shape = NETS[net]
+    if batch:
+        shape = (batch, *shape[1:])
     torch.manual_seed(0)
 
     _ITER[0] += 1
@@ -113,7 +124,7 @@ def run(net, learn, iters, warmup, mode="both-fused"):
     torch.cuda.synchronize()
     ms = (time.perf_counter() - t0) / iters * 1e3
 
-    n_fused, n_skipped, fused_bytes = fused_stats(model) if learn else (0, 0, 0)
+    n_fused, n_skipped, fused_bytes, n_ds, ds_bytes = fused_stats(model) if learn else (0, 0, 0, 0, 0)
     peak = torch.cuda.max_memory_allocated() / 1024 ** 2
     n_ims = len({id(m) for m in model.modules() if isinstance(m, IrrepsMapFourierBLact)})
 
@@ -121,6 +132,7 @@ def run(net, learn, iters, warmup, mode="both-fused"):
     torch.cuda.empty_cache()
     return dict(ms=ms, build_s=build_s, first_s=first_s, n_fused=n_fused,
                 n_skipped=n_skipped, fused_mib=fused_bytes / 1024 ** 2, peak_mib=peak,
+                n_ds=n_ds, ds_mib=ds_bytes / 1024 ** 2,
                 n_irrepmaps=n_ims)
 
 
@@ -130,30 +142,35 @@ def main():
     ap.add_argument("--iters", type=int, default=10)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--no-fuse", action="store_true", help="measure the original path")
+    ap.add_argument("--batch", type=int, default=None, help="override the batch size")
+    ap.add_argument("--modes", nargs="*", default=None, choices=list(MODES))
     args = ap.parse_args()
 
-    modes = ["original"] if args.no_fuse else list(MODES)
+    modes = ["original"] if args.no_fuse else (args.modes or list(MODES))
     for net in args.net:
         print(f"\n=== {net} ===")
-        fixed = run(net, learn=False, iters=args.iters, warmup=args.warmup)
+        fixed = run(net, learn=False, iters=args.iters, warmup=args.warmup, batch=args.batch)
         print(f"  fixed equivariance      : {fixed['ms']:8.2f} ms/iter"
               f"   build {fixed['build_s']:5.1f} s   peak {fixed['peak_mib']:7.0f} MiB")
 
         base = None
         for mode in modes:
-            r = run(net, learn=True, iters=args.iters, warmup=args.warmup, mode=mode)
+            r = run(net, learn=True, iters=args.iters, warmup=args.warmup, mode=mode, batch=args.batch)
             base = base or r["ms"]
             print(f"  learnable {mode:12s}  : {r['ms']:8.2f} ms/iter"
                   f"   build {r['build_s']:5.1f} s   peak {r['peak_mib']:7.0f} MiB"
                   f"   x{r['ms']/fixed['ms']:5.1f} vs fixed"
                   f"   x{base/r['ms']:5.1f} vs original")
-            if MODES[mode]["basis"]:
+            if MODES[mode]["basis"] or MODES[mode]["ds"]:
                 print(f"      irrepmaps {r['n_irrepmaps']}, basis-level maps {r['n_fused']}"
-                      f" (over budget, coeff-level instead: {r['n_skipped']}),"
-                      f" T total {r['fused_mib']:.0f} MiB, first step {r['first_s']:.1f} s")
+                      f" (T total {r['fused_mib']:.0f} MiB); over budget: {r['n_skipped']},"
+                      f" of which direct-sum fused {r['n_ds']} ({r['ds_mib']:.0f} MiB);"
+                      f" first step {r['first_s']:.1f} s")
 
     sbs.FUSE_LEARNABLE_BASIS = True
     wes.FUSE_COEFF = True
+    sbs.FUSE_DIRECT_SUM = True
+    sbs.OUT_OF_PLACE_ASSEMBLY = True
 
 
 if __name__ == "__main__":

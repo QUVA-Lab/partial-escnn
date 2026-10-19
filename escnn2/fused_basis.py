@@ -160,7 +160,12 @@ def build_fused_basis(
     """
     if not irrepmaps:
         return None
+    # Measure T in full precision, whatever the caller's autocast state.
+    with torch.autocast(device_type=points.device.type, enabled=False):
+        return _build_fused_basis(sample_fn, irrepmaps, points, budget_bytes)
 
+
+def _build_fused_basis(sample_fn, irrepmaps, points, budget_bytes):
     fts = [_materialise_fts_out(im) for im in irrepmaps]
     sizes = [t.numel() for t in fts]
     F = sum(sizes)

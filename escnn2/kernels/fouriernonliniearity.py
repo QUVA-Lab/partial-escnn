@@ -15,6 +15,173 @@ from functools import partial
 
 __all__ = ["FourierPointwise", "FourierELU"]
 
+# Normalise learnt likelihoods with the single-node autograd Function below, batched
+# over all irrepmaps that share a grid layout. Disable for A/B measurement against
+# the plain autograd implementation.
+FUSE_NORMALISATION = True
+
+
+class _BatchedFTSoftmaxFn(torch.autograd.Function):
+    r"""Fused forward/backward of :meth:`FTSoftmaxNormalisation._normalise_reference`
+    for ``n`` independent coefficient vectors at once.
+
+    The normalisation acts on a tiny vector (10-35 Fourier coefficients) once per
+    learnt likelihood per update. With plain autograd every layer pays ~40 tiny
+    ops forward+backward, all dispatch overhead. Here all likelihoods of a model
+    that share a grid layout go through one node with a hand-derived backward.
+
+    Row ``i`` is ``x_i`` (one irrepmap's ``fts_in``) with its own matrices
+    ``A_i`` (main grid + identity grid) and ``Ainv_i``. With ``L = A x`` the
+    logits on the main grid (``G`` points), ``m = max L``, ``p = softmax(L)``:
+
+    * ``y = exp(L - m) / mean(exp(L - m)) = G p``, so
+      ``dL = y * gy - p * <y, gy>`` with ``gy = Ainv^T g_out``.
+    * ``z = log mean exp(L - m) + m``, so ``dL = g_z p`` (the ``m`` terms cancel
+      exactly).
+    * ``identity_val = L[e] - max(m, m_id)``: ``g_idv`` goes to the identity
+      entry, and minus it to the maximiser(s), split exactly as autograd splits
+      ``torch.max`` (evenly over ties) and ``torch.maximum`` (halves on a tie).
+      Ties are the normal case at a uniform initialisation.
+
+    Inputs are passed as separate tensors and every row gets its own outputs, so
+    a row whose outputs are not used by the loss receives ``None`` and its
+    parameter gets no gradient -- exactly as if it had been normalised on its own.
+    (With a stacked input it would receive zeros, which sets ``.grad``, fires the
+    irrepmap's dirty hook and moves stateful optimisers.)
+
+    Returns ``(*out_rows, *z_rows, *idv_rows)``, each ``out_i`` of shape ``(Fo,)``
+    and ``z_i``, ``idv_i`` 0-dim.
+    """
+
+    @staticmethod
+    def forward(ctx, A_all, Ainv, n_grid: int, id_ind: int, *xs):
+        with torch.autocast(device_type=A_all.device.type, enabled=False):
+            return _BatchedFTSoftmaxFn._forward(ctx, A_all, Ainv, n_grid, id_ind, *xs)
+
+    @staticmethod
+    def _forward(ctx, A_all, Ainv, n_grid, id_ind, *xs):
+        n = len(xs)
+        X = torch.stack(xs).unsqueeze(-1)                       # (n, F, 1)
+        L_all = torch.bmm(A_all, X).squeeze(-1)                 # (n, Gt)
+        L = L_all[:, :n_grid]
+
+        m = L.amax(dim=1, keepdim=True)
+        e = torch.exp(L - m)
+        s = e.mean(dim=1, keepdim=True)
+        y = e / s
+        z = torch.log(s) + m
+
+        has_id = L_all.shape[1] > n_grid
+        if has_id:
+            m_id = L_all[:, n_grid:].amax(dim=1, keepdim=True)
+            total_max = torch.maximum(m, m_id)
+        else:
+            m_id = m
+            total_max = m
+
+        idv = L[:, id_ind : id_ind + 1] - total_max
+        out = torch.bmm(Ainv, y.unsqueeze(-1)).squeeze(-1)      # (n, Fo)
+
+        ctx.save_for_backward(L_all, y, m, m_id, A_all, Ainv)
+        ctx.n_grid, ctx.id_ind, ctx.has_id, ctx.n = n_grid, id_ind, has_id, n
+        ctx.set_materialize_grads(False)
+        return (*out.unbind(0), *z.view(n).unbind(0), *idv.view(n).unbind(0))
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx, *grads):
+        with torch.autocast(device_type=ctx.saved_tensors[0].device.type, enabled=False):
+            return _BatchedFTSoftmaxFn._backward(ctx, *grads)
+
+    @staticmethod
+    def _backward(ctx, *grads):
+        L_all, y, m, m_id, A_all, Ainv = ctx.saved_tensors
+        grads = [g.to(y.dtype) if g is not None and g.dtype != y.dtype else g for g in grads]
+        G, n, idx = ctx.n_grid, ctx.n, ctx.id_ind
+        g_outs, g_zs, g_idvs = grads[:n], grads[n : 2 * n], grads[2 * n :]
+        used = [
+            a is not None or b is not None or c is not None
+            for a, b, c in zip(g_outs, g_zs, g_idvs)
+        ]
+
+        def stack(gs, shape):
+            if all(g is None for g in gs):
+                return None
+            return torch.stack(
+                [g if g is not None else y.new_zeros(shape) for g in gs]
+            )
+
+        g_out = stack(g_outs, (Ainv.shape[1],))
+        g_z = stack(g_zs, ())
+        g_idv = stack(g_idvs, ())
+
+        p = y / G
+        if g_out is not None:
+            g_y = torch.bmm(g_out.unsqueeze(1), Ainv).squeeze(1)    # (n, G)
+            yg = y * g_y
+            g_main = yg - p * yg.sum(dim=1, keepdim=True)
+        else:
+            g_main = torch.zeros_like(y)
+        if g_z is not None:
+            g_main = g_main + g_z.unsqueeze(1) * p
+
+        g_id_grid = None
+        if g_idv is not None:
+            g_idv = g_idv.unsqueeze(1)                               # (n, 1)
+            g_main[:, idx : idx + 1] += g_idv
+            if ctx.has_id:
+                # torch.maximum's backward: all to the larger, half each on a tie
+                w_main = torch.where(m == m_id, 0.5, (m > m_id).to(m.dtype))
+                g_m = -g_idv * w_main
+                g_mid = -g_idv * (1 - w_main)
+                tie_id = (L_all[:, G:] == m_id).to(y.dtype)
+                g_id_grid = tie_id * (g_mid / tie_id.sum(dim=1, keepdim=True))
+            else:
+                g_m = -g_idv
+            # torch.max (full reduction): split evenly over the tied maxima
+            tie = (L_all[:, :G] == m).to(y.dtype)
+            g_main = g_main + tie * (g_m / tie.sum(dim=1, keepdim=True))
+
+        if ctx.has_id:
+            if g_id_grid is None:
+                g_id_grid = L_all.new_zeros(n, L_all.shape[1] - G)
+            g_L = torch.cat([g_main, g_id_grid], dim=1)
+        else:
+            g_L = g_main
+
+        g_X = torch.bmm(g_L.unsqueeze(1), A_all).squeeze(1)        # (n, F)
+        g_xs = [g_X[i] if used[i] else None for i in range(n)]
+        return (None, None, None, None, *g_xs)
+
+
+def normalise_batched(acts: List["FTSoftmaxNormalisation"], xs: List[torch.Tensor],
+                      A_all: torch.Tensor = None, Ainv: torch.Tensor = None):
+    """Normalise one coefficient vector per module in a single autograd node.
+
+    All modules must share the grid layout (see :meth:`FTSoftmaxNormalisation.batch_key`).
+    Sets ``z`` and ``identity_val`` on each module, as :meth:`~FTSoftmaxNormalisation.normalise`
+    does, and returns the list of normalised vectors. ``A_all`` / ``Ainv`` may be
+    passed pre-stacked to save the two ``torch.stack`` calls.
+    """
+    if A_all is None:
+        A_all = torch.stack([a._stacked_A()[0] for a in acts])
+    if Ainv is None:
+        Ainv = torch.stack([a.Ainv for a in acts])
+    a0 = acts[0]
+    n = len(acts)
+    # Always full precision, also under torch.autocast (which would otherwise run
+    # the bmm's in fp16/bf16): identity_val is a cancellation L[e] - max(L) that the
+    # alignment loss drives to zero, z feeds the KL terms through a log-sum-exp, and
+    # the networks amplify a relative error in these coefficients ~1000x in their
+    # gradients (benchmarks/README.md, "Precision"). It is a few dozen floats, so
+    # fp32 costs nothing. Autocast is a thread-local state that also governs the
+    # backward pass, so the Function disables it in both directions itself.
+    xs = [x.to(A_all.dtype) for x in xs]
+    res = _BatchedFTSoftmaxFn.apply(A_all, Ainv, a0.A.shape[0], a0.identiy_ind, *xs)
+    for i, act in enumerate(acts):
+        act.z = res[n + i]
+        act.identity_val = res[2 * n + i].view(1, 1)
+    return list(res[:n])
 
 def _build_kernel(G: Group, irrep: List[tuple]):
     kernel = []
@@ -299,12 +466,23 @@ class FTSoftmaxNormalisation(EquivariantModule):
         """
         if not hasattr(self, "A_identity"):
             return self.A, self.A.shape[0]
-        stacked = getattr(self, "A_stacked", None)
-        if stacked is None or stacked.device != self.A.device or stacked.dtype != self.A.dtype:
+        # Rebuild when either source tensor was replaced (.to()) or modified in
+        # place (load_state_dict copies a checkpoint's A_identity into the buffer).
+        src = self.matrices_version()
+        if getattr(self, "_A_stacked_src", None) != src:
             self.register_buffer(
                 "A_stacked", torch.cat([self.A, self.A_identity], dim=0), persistent=False
             )
+            self._A_stacked_src = src
         return self.A_stacked, self.A.shape[0]
+
+    def matrices_version(self) -> tuple:
+        """Changes whenever A, A_identity or Ainv is replaced or modified in place."""
+        return tuple(
+            (id(t), t._version)
+            for t in (self.A, getattr(self, "A_identity", None), self.Ainv)
+            if t is not None
+        )
 
     def normalise(self, x_hat: torch.Tensor) -> torch.Tensor:
         r"""Tensor-level core of :meth:`forward`.
@@ -322,6 +500,23 @@ class FTSoftmaxNormalisation(EquivariantModule):
         Returns:
             the normalised coefficients, shape ``(b, channels, rho_out.size, *spatial)``
         """
+        # The fused node covers the single-vector case IrrepsMapFourierBLact uses;
+        # batched / spatial inputs (the GeometricTensor path) keep plain autograd.
+        if FUSE_NORMALISATION and x_hat.dim() == 3 and x_hat.shape[:2] == (1, 1):
+            (y,) = normalise_batched([self], [x_hat.reshape(-1)])
+            return y.view(1, 1, -1)
+        # Kept out of autocast for the same reasons as normalise_batched.
+        with torch.autocast(device_type=x_hat.device.type, enabled=False):
+            return self._normalise_reference(x_hat.to(self.A.dtype))
+
+    def batch_key(self) -> tuple:
+        """Modules with equal keys can be normalised together by :func:`normalise_batched`."""
+        A_all, n_grid = self._stacked_A()
+        return (tuple(A_all.shape), tuple(self.Ainv.shape), n_grid, self.identiy_ind,
+                A_all.device, A_all.dtype)
+
+    def _normalise_reference(self, x_hat: torch.Tensor) -> torch.Tensor:
+        """Plain-autograd definition of :meth:`normalise`; ``_BatchedFTSoftmaxFn`` must match it."""
         A_all, n_grid = self._stacked_A()
 
         # One contraction for the main grid and the identity grid together.

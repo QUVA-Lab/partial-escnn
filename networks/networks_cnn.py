@@ -638,8 +638,8 @@ class SteerableCNN3D(nn.EquivariantModule):
     ):
         super(SteerableCNN3D, self).__init__()
 
-        self.learn_eq = (learn_eq,)
-        self.normalise_basis = (normalise_basis,)
+        self.learn_eq = learn_eq
+        self.normalise_basis = normalise_basis
 
         self._L_in, self._L_out = L_in, L_out
 

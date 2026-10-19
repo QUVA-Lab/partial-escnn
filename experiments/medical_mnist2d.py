@@ -229,7 +229,10 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
     optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
 
     wandb.watch(model, loss_fn, log="all", log_freq=len(train_loader))
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    # Loss scaling is only needed for fp16; bf16 has fp32's exponent range.
+    scaler = torch.cuda.amp.GradScaler(enabled=use_amp and AMP_DTYPE == torch.float16)
+    stats = dict(amp=AMP_MODE, epochs=[], iter_ms=[], data_wait_ms=[])
+    torch.cuda.reset_peak_memory_stats()
     if not "3d" in config.dataset:
         log_learned_equivariance(
             irrepmaps,
@@ -256,10 +259,13 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
             running_kl_loss,
             running_kl_uni,
         ) = (0, 0, 0, 0, 0)
+        t_prev = time.perf_counter()
         for i, (x, targets) in enumerate(train_loader):
+            t_batch = time.perf_counter()
+            stats["data_wait_ms"].append((t_batch - t_prev) * 1e3)
             with torch.autocast(
                 device_type=DEVICE,
-                dtype=torch.bfloat16 if DEVICE == "cpu" else torch.float16,
+                dtype=AMP_DTYPE,
                 enabled=use_amp,
             ):
                 start = time.time()
@@ -289,11 +295,21 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
+            if scaler.is_enabled():
+                # A scale decrease means this step's update was skipped (inf/nan grads).
+                stats.setdefault("grad_scale", []).append(scaler.get_scale())
             optimizer.zero_grad(set_to_none=True)
 
             # for irrepmap in irrepmaps:
             #     irrepmap.fts_in.requires_grad = False
             end = time.time()
+            # loss.item() above already synchronises every iteration, so this is
+            # the wall time of the step without adding a sync of our own.
+            t_prev = time.perf_counter()
+            stats["iter_ms"].append((t_prev - t_batch) * 1e3)
+
+        torch.cuda.synchronize()
+        stats["epochs"].append(dict(train_s=time.time() - start_time, iters=i + 1))
 
         if epoch == 9 and config.early_stop:
             for irrepmap in irrepmaps:
@@ -317,11 +333,13 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
             max_val_acc = val_acc
             with torch.autocast(
                 device_type=DEVICE,
-                dtype=torch.bfloat16 if DEVICE == "cpu" else torch.float16,
+                dtype=AMP_DTYPE,
                 enabled=use_amp,
             ):
                 model_name = log_checkpoint(dict(config), model, optimizer)
 
+        stats["epochs"][-1].update(train_loss=running_ep_loss / (i + 1), train_acc=running_acc / (i + 1),
+                                   test_acc=test_acc, val_acc=val_acc, test_loss=test_loss, val_loss=val_loss)
         print(
             f"Epoch {epoch}: test loss {test_loss:.4f} test acc:{test_acc:.4f} val loss {val_loss:.4f} val acc:{val_acc:.4f}"
         )
@@ -346,7 +364,7 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
         )
         with torch.autocast(
             device_type=DEVICE,
-            dtype=torch.bfloat16 if DEVICE == "cpu" else torch.float16,
+            dtype=AMP_DTYPE,
             enabled=use_amp,
         ):
             model.eval()
@@ -362,7 +380,7 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
     if "organ" not in config.dataset:
         with torch.autocast(
             device_type=DEVICE,
-            dtype=torch.bfloat16 if DEVICE == "cpu" else torch.float16,
+            dtype=AMP_DTYPE,
             enabled=use_amp,
         ):
             model.train()
@@ -375,7 +393,7 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
     # )
     with torch.autocast(
         device_type=DEVICE,
-        dtype=torch.bfloat16 if DEVICE == "cpu" else torch.float16,
+        dtype=AMP_DTYPE,
         enabled=use_amp,
     ):
         log_learned_equivariance(
@@ -388,6 +406,29 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
         if config.iteration == 0 and not "3d" in config.dataset:
             log_equivariance_error(model, config, test_loader)
     save_and_log_model(dict(config), model, optimizer)
+    if SAVE_STATS:
+        save_run_stats(SAVE_STATS, stats, irrepmaps, max_test_acc, max_val_acc)
+
+
+def save_run_stats(path, stats, irrepmaps, max_test_acc, max_val_acc):
+    """Timings, memory and every layer's learnt likelihood, for comparing runs
+    (e.g. AMP vs fp32). The density is the normalised likelihood on the
+    irrepmap's own group grid (the softmax of A @ fts_in), in fp32."""
+    stats["peak_mem_mib"] = torch.cuda.max_memory_allocated() / 2**20
+    stats["max_test_acc"], stats["max_val_acc"] = max_test_acc, max_val_acc
+    likelihoods = {}
+    with torch.no_grad(), torch.autocast(device_type=DEVICE, enabled=False):
+        for im in irrepmaps:
+            act = im.activation
+            logits = act.A @ im.fts_in.float()
+            likelihoods[im.layer_id] = dict(
+                fts_in=im.fts_in.detach().float().cpu(),
+                fts_out=im.fts_out.detach().float().cpu(),
+                density=torch.softmax(logits, 0).cpu() * logits.numel(),
+                kl_uniform=float(im.kl_divergence(None)),
+            )
+    torch.save(dict(stats=stats, likelihoods=likelihoods), path)
+    print(f"saved run stats to {path}")
 
 
 def load_checkpoint(model, model_name):
@@ -608,7 +649,7 @@ def test_nn(model, test_loader, loss_fn, dataset):
     with torch.no_grad():
         with torch.autocast(
             device_type=DEVICE,
-            dtype=torch.bfloat16 if DEVICE == "cpu" else torch.float16,
+            dtype=AMP_DTYPE,
             enabled=use_amp,
         ):
             model.eval()
@@ -621,7 +662,7 @@ def test_nn(model, test_loader, loss_fn, dataset):
         for i, (x, targets) in enumerate(test_loader):
             with torch.autocast(
                 device_type=DEVICE,
-                dtype=torch.bfloat16 if DEVICE == "cpu" else torch.float16,
+                dtype=AMP_DTYPE,
                 enabled=use_amp,
             ):
                 x = x.to(DEVICE)
@@ -925,7 +966,24 @@ if __name__ == "__main__":
         help="equiv weight decay",
     )
 
+    parser.add_argument(
+        "--amp",
+        choices=["fp16", "bf16", "off"],
+        default="fp16",
+        help="autocast precision for training (fp16 with loss scaling was the original behaviour)",
+    )
+    parser.add_argument(
+        "--save_stats",
+        type=str,
+        default=None,
+        help="write timings, peak memory and the learnt likelihoods to this file (torch.save)",
+    )
+
     args = parser.parse_args()
+    AMP_MODE = args.amp
+    USE_AMP = args.amp != "off"
+    AMP_DTYPE = torch.bfloat16 if (DEVICE == "cpu" or args.amp == "bf16") else torch.float16
+    SAVE_STATS = args.save_stats
 
     for iteration in args.iterations:
         config = create_config(args, iteration)

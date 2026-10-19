@@ -10,16 +10,54 @@ using the venv at `/home/larsve/projects/thesis_venv`.
 
 ---
 
+## 0. Fixed: `SteerableCNN3D` ignored `learn_eq=False`
+
+`networks/networks_cnn.py`, `SteerableCNN3D.__init__`, had (since the initial commit)
+
+```python
+self.learn_eq = (learn_eq,)                 # a 1-tuple -- always truthy
+self.normalise_basis = (normalise_basis,)   # same
+```
+
+passed straight to `R3Conv(learnable_eq=..., normalise_basis=...)`. So **every
+`SteerableCNN3D` built learnable-equivariance layers, and `--no_norm` was ignored for
+it**, until the fix (both trailing commas removed). `SteerableCNN3DResnet` and the 2D
+networks were not affected. 3D runs of `medical_mnist2d.py` / `eval_model.py` without
+`--resnet` and without `--learn_eq` made before the fix actually learnt a degree of
+equivariance from a uniform start; any such "fixed equivariance" result should be
+re-run.
+
+For this log: the earlier conclusion "`cnn3d` learnable = fixed, convolution-bound"
+compared learnable against learnable. All 3D "fixed" numbers below are genuinely
+fixed (they were measured with an equivalent benchmark-side workaround before the fix).
+
 ## 1. Headline result
 
 A full training iteration (forward + backward + optimizer step) of the project's own
-`SteerableCNN` / `SteerableCNN3D`, learnable vs. fixed equivariance:
+`SteerableCNN` / `SteerableCNN3D` (`bench_network.py`, default batch: 8 for 2D, 2 for 3D):
 
-| network | fixed equivariance | learnable **before** | learnable **after** | speedup | overhead vs fixed |
+| network | fixed equivariance | learnable, original | learnable, round 1 | learnable, **now** | overhead vs fixed |
 |---|---|---|---|---|---|
-| `cnn2d`   (O(2), L=2)  | 13.81 ms | 400.51 ms | **19.86 ms** | **20.2×** | 29.0× → **1.4×** |
-| `cnn2d_c8` (C8, L=2)   | 13.96 ms | 396.71 ms | **20.77 ms** | **19.1×** | 28.4× → **1.5×** |
-| `cnn3d`   (SO(3), L=2) | 362.13 ms | 692.86 ms | **362.64 ms** | **1.9×** | 1.9× → **1.0×** |
+| `cnn2d`   (O(2), L=2)  | 14.2 ms | 400.5 ms | 21.0 ms | **16.5 ms** | 29× → **1.16×** |
+| `cnn2d_c8` (C8, L=2)   | 13.9 ms | 396.7 ms | 20.8 ms | **16.7 ms** | 28× → **1.20×** |
+| `cnn3d`   (SO(3), L=2) | **20.4 ms** | 692.9 ms | 367 ms | **31.0 ms** | 34× → **1.5×** |
+
+("Round 1" is the state after the basis/coeff-level fusion of section 3a-d; "now"
+adds 3e-3i. The 3D fixed number is the corrected one, see section 0 -- it was
+previously reported as 362 ms.)
+
+**Larger batches.** The learnable overhead is a per-step constant (it depends on the
+layers, not on the data), so it vanishes as the batch grows:
+
+| network | batch | fixed | learnable | ratio |
+|---|---|---|---|---|
+| `cnn2d`    |  256 | 21.2 ms | 22.5 ms | 1.06× |
+| `cnn2d`    | 1024 | 56.0 ms | 57.2 ms | 1.02× |
+| `cnn2d`    | 4096 | 202.5 ms | 203.5 ms | 1.005× |
+| `cnn2d_c8` |  256 | 17.7 ms | 18.5 ms | 1.05× |
+| `cnn2d_c8` | 4096 | 144.7 ms | 145.8 ms | 1.01× |
+| `cnn3d`    |   16 | 68.3 ms | 78.9 ms | 1.16× |
+| `cnn3d`    |   64 | 249.3 ms | 260.6 ms | 1.05× |
 
 Single `R2Conv` / `R3Conv` layers (`bench.py`), training iteration:
 
@@ -33,8 +71,7 @@ Single `R2Conv` / `R3Conv` layers (`bench.py`), training iteration:
 | `so3_small`   | 0.81 ms | 58.62 ms | **1.81 ms** | 32.4× | 34.53 → **0.59 ms** |
 | `so3_profile` | 0.82 ms | 58.49 ms | **1.79 ms** | 32.7× | 34.58 → **0.59 ms** |
 
-The learnable path is no longer dominated by basis reconstruction: for `cnn3d` it now
-costs the same as fixed equivariance, and for the 2D nets it is within 1.5×.
+(Single-layer numbers are from round 1.)
 
 A wide single layer (O(2), L=4, **128 → 128** fields of 4 irreps, batch 32, 28×28),
 via `python experiments/cnn_profile_claude.py --compare`:
@@ -185,6 +222,131 @@ gradient to `fts_in` — silently training nothing. Normal training never hit th
 cached value is detached while gradients are enabled, and both builders re-dirty the
 maps when they finish probing.
 
+### e. Cross-layer batched normalisation — `_BatchedFTSoftmaxFn` in `fouriernonliniearity.py`
+
+After round 1 the softmax normalisation was the largest learnable-specific cost: ~40
+tiny autograd ops forward+backward per likelihood (one per layer), ~1 ms of CPU per
+layer per step for ~1 µs of GPU arithmetic, i.e. pure dispatch and autograd-node
+overhead. Two changes:
+
+* **One autograd node with a hand-derived backward** (`_BatchedFTSoftmaxFn`). The
+  derivation is in its docstring; the subtle part is `identity_val = L[e] − max(m, m_id)`,
+  whose gradient must split over tied maxima exactly as autograd splits `torch.max`
+  (evenly) and `torch.maximum` (halves) — ties are the *normal* case at a uniform
+  initialisation. `_normalise_reference` keeps the plain-autograd definition.
+* **All stale likelihoods of a model are normalised in one call.** When an irrepmap
+  needs a refresh, `IrrepsMapFourierBLact._refresh_fts` also refreshes every other
+  stale irrepmap with the same grid layout (`FTSoftmaxNormalisation.batch_key`), stacking
+  their (per-instance, randomly drawn) identity grids. Layers that run later then hit
+  their cache, exactly as after refreshing themselves.
+  The Function returns **separate outputs per row**, so a row whose outputs are unused
+  receives `None` and its parameter no gradient. With a stacked input it would receive
+  zeros, which sets `.grad`, fires the dirty hook (so a stale irrepmap from a previous
+  model in the same process would be re-normalised forever) and moves Adam.
+
+`cnn2d`: 21.0 → **16.7 ms**. Switch: `escnn2.kernels.fouriernonliniearity.FUSE_NORMALISATION`.
+
+While there: `_stacked_A` cached `A_stacked` keyed only on device/dtype, so a
+`load_state_dict` (which copies a checkpoint's random `A_identity` in place) left it
+stale. Both stacking caches are now keyed on tensor identity *and* `_version`
+(`matrices_version()`).
+
+### f. Out-of-place basis assembly — `_sample_kernel_basis` in `basissampler_singleblock.py`
+
+escnn's `SteerableKernelBasis.sample` assembles a direct-sum basis by letting every
+irrep-pair sub-basis write **in place into a slice** of one preallocated tensor per
+harmonic. Fine for escnn, which samples once at construction; here it runs with
+autograd every step, and the backward of each in-place write into a view
+(`CopySlices`) clones the *entire* tensor — cost ∝ (#irrep pairs) × (basis size). On
+the 3D net that was ~95% of a training step: half of the GPU time was device-to-device
+memcpy, a third `add_`, the rest `fill_`.
+
+Each pair owns a contiguous range of basis rows and its own `(o, i)` sub-block, so the
+same tensor is obtained by sampling each pair into a fresh tensor, zero-padding it and
+concatenating once: O(size) both ways. The two live `sample_harmonics` likewise
+return their result directly when no `out` buffer is passed (`_sample_harmonics_new`),
+as a single GEMM instead of an `einsum` (whose CPU-side planning cost ~5× the matmul
+at these sizes). Also:
+
+* **Repeated irrep pairs are sampled once.** A field type repeats irreps and
+  repeated pairs share one sub-basis object (escnn2 caches them per irrep pair and
+  `layer_id`), so half the sampling was recomputing identical results.
+* **Harmonics cached** per sampling grid (they depend only on the points).
+
+`cnn3d`: 367 → 95 ms. Switch: `escnn2.basissampler_singleblock.OUT_OF_PLACE_ASSEMBLY`.
+
+### g. A device→host sync per sampler — `SingleBlockBasisSampler._mask_and_normalise`
+
+`basis[mask]` with a boolean mask computes `nonzero()` on the host: a sync on every
+forward and backward of every sampler on the coeff-level path. Now a precomputed
+integer index (`index_select`), skipped entirely when the mask keeps everything.
+95 → 86 ms on `cnn3d`.
+
+### h. Direct-sum-level fusion — `escnn2/fused_directsum.py` (new)
+
+The memory-cheap middle level between coeff-level and basis-level fusion, used when the
+basis-level map is over budget (4 of `cnn3d`'s 6 samplers). It re-expresses the whole
+direct sum as
+
+```
+c   = W @ fts_out                          one GEMV: every coefficient block of every pair
+P_j = Ys_j @ c[rows_j].T                   one GEMM per harmonic j
+S_j = zeros.index_copy(dst_j, P_j[:, src_j])   blocks into the (b, o, i) layout
+```
+
+`W` is literally the irrep pairs' own measured coeff maps, concatenated with rows
+grouped by harmonic (no padding — the same few MiB the pairs already hold), and
+`src_j`/`dst_j` encode the layout escnn's `_slices` and `sample_harmonics` define.
+At build time it is compared, in true fp32 and with a *random* coefficient vector,
+against the out-of-place reference assembly and declines with a warning on mismatch
+(the check caught a TF32 artefact during development: under
+`set_float32_matmul_precision("high")` two equivalent contractions differ by ~3e-4).
+
+One trap fixed on the way: gathering from a padded zero column instead of
+`index_copy` makes the backward an `index_add` in which every empty position hits that
+one column — atomics contending on a single address, ~3 ms per layer.
+
+`cnn3d`: 80 → **31 ms**, using 100 MiB of maps for the four layers (vs ~18 GiB if they
+had basis-level maps instead, which gives ~55 ms). With basis-level fusion disabled
+entirely, direct-sum alone gives 31.2 ms on `cnn3d` and 20.7 ms on `cnn2d` (vs 16.5 ms
+with basis-level maps) at near-zero memory — a good fallback for large models.
+Switch: `escnn2.basissampler_singleblock.FUSE_DIRECT_SUM`.
+
+Fusion levels now, in order of preference per sampler: basis-level map (if within
+`DEFAULT_BUDGET_BYTES`) → direct-sum → coeff-level → original.
+
+### i. Precision guards under autocast
+
+See section 7. The batched normalisation, the coeff-level GEMM, the direct-sum fusion
+and `kl_divergence` now run in fp32 even inside `torch.autocast` (the basis-level GEMM
+already did).
+
+### j. Fused maps were measured in half precision under autocast
+
+All fused maps are built lazily on the first forward pass. In a training script that
+runs its forward inside `torch.autocast` (as `medical_mnist2d.py` always has), the
+probes that *measure* the maps ran the reference code with fp16/bf16 matmuls, so:
+
+* the basis-level `T` and the coeff-level maps were silently built with ~1e-3 rounding
+  baked in, used for the rest of training;
+* the direct-sum self-check (3h) correctly rejected its map, so those layers fell back
+  to the unfused path: AMP training steps were **1.85× slower than fp32** (111 vs 60 ms).
+
+Now `SingleBlockBasisSampler.forward` runs entirely outside autocast (the basis it
+returns is fp32 on every path, as the basis-level GEMM's already was; the convolution
+still runs in half precision), and the three builders disable autocast themselves.
+`test_amp.py` gained a check that maps first built under fp16 autocast equal maps built
+in fp32 (they do, to ≤3e-8) and that no sampler falls back.
+
+### k. `get_distribution` built the same plotting grid once per layer
+
+`IrrepsMapFourierBLact.get_distribution` (used by `log_learned_equivariance` in the
+experiment scripts) builds `InvFourier` samplers over a dense SO(3) grid, evaluating the
+representation at ~40k group elements in Python: ~23 s each, two per layer, i.e. ~280 s
+per 3D run -- more than the whole training. They depend only on the group, the output
+bandlimit and the grid, so they are now shared by all layers (`_INV_FOURIER_CACHE`):
+~47 s per run.
+
 ---
 
 ## 4. Correctness
@@ -196,6 +358,9 @@ cd benchmarks
 python test_fused_equivalence.py     # each fusion level vs the ORIGINAL implementation
 python test_numerics.py              # current code vs stored pre-optimisation goldens
 python test_numerics.py --save --reference   # regenerate goldens from the original path
+python test_normalisation.py         # fused/batched normalisation vs plain autograd
+python test_network_equivalence.py   # whole networks, real loss, several optimizer steps
+python test_amp.py                   # likelihood path stays fp32 under bf16/fp16 autocast
 ```
 
 **`test_fused_equivalence.py`** is the decisive test. For the same model, parameters
@@ -212,7 +377,36 @@ break the backward.
 ```
 
 All six configs pass at ≤ 1.3e-6 (float32 roundoff), 2D and 3D, continuous and
-discrete groups.
+discrete groups. It now runs five modes: `original` (escnn's in-place assembly, no
+fusion), `out-of-place`, `coeff-fused`, `direct-sum` and `basis-fused`.
+
+**`test_normalisation.py`** compares `_BatchedFTSoftmaxFn` with `_normalise_reference`
+for O(2), SO(2) and SO(3), with and without identity grid, a smaller output bandlimit,
+the tied uniform case, and the batched multi-likelihood path (including that an
+unused row gets *no* gradient): 228 comparisons, worst 8.9e-7.
+
+**`test_network_equivalence.py`** is the one that sees interactions between layers.
+It trains `cnn2d`, `cnn2d_c8` and `cnn3d` for a few SGD steps with the loss the
+experiment scripts use — task + KL (layer-to-layer and vs uniform) + alignment — so
+the gradients through `fts_out`, `z` and `identity_val` of every layer are exercised,
+as is the refresh protocol across steps. `--only {basis,coeff,norm,assembly,directsum}`
+switches off a single level. Two things were needed to make it meaningful:
+
+* **Lock-step, not free-running.** At each step both modes compute gradients from the
+  same parameters, then the step is taken with the fused ones. Comparing free-running
+  trajectories is useless for `cnn3d`: even the same mode run twice diverges to O(1)
+  within three steps (`--noise-floor`).
+* **A conditioning control.** These nets amplify roundoff ~1000× in backward:
+  nudging the *reference's own* `fts_in` by one part in 1e7 moves its gradients by
+  5e-5 – 1.4e-4. The test measures this per net and passes when the fused-vs-reference
+  error is within 5× of it. Forward quantities agree to ~1e-7 throughout (`fts_out`,
+  `z`, every layer's filter; logits 8e-7). With only the normalisation switched,
+  the 2D nets agree to 1.7e-7.
+
+**`test_amp.py`** (see section 7) checks under bf16 and fp16 autocast that `fts_out`,
+`z`, `identity_val`, the KL terms, the fused-map outputs and `fts_in.grad` are fp32,
+that the likelihood-path quantities match a pure-fp32 run (they do, to ≤3e-7), and
+that the likelihood still trains in a 20-step bf16 run.
 
 **`test_numerics.py`** pins the current code against goldens captured from the
 original implementation (filter, output, loss, all gradients, `c^{jj'}` matrices,
@@ -251,19 +445,26 @@ oracle, so it generalises to 3D without hand-deriving axis conventions.
 |---|---|
 | `common.py` | configs (2D/3D, continuous/discrete), deterministic parameter init with a *non-uniform* likelihood, input builders |
 | `bench.py` | timing per layer, `--parts` for a stage breakdown, `-o` for JSON |
-| `bench_network.py` | end-to-end on the real `SteerableCNN`/`SteerableCNN3D`, all three modes, reports fused-map memory and build time |
+| `bench_network.py` | end-to-end on the real `SteerableCNN`/`SteerableCNN3D`; `--modes {original,coeff-fused,direct-sum,both-fused}`, `--batch N`; reports fused-map memory (basis-level and direct-sum) and build time |
+| `profile_network.py` | op-level profile of a full network training step (`--net`, `--fixed`, `--trace`) |
 | `profile_hotpath.py` | op-level profile, launch counts, CPU-vs-GPU boundedness |
 | `count_calls.py` | how many times each stage runs per forward, and how few numbers it produces |
 | `micro.py` | breakdown of what remains (normalisation vs GEMM vs weights contraction) |
-| `test_fused_equivalence.py`, `test_numerics.py`, `goldens.pt` | correctness |
+| `test_fused_equivalence.py`, `test_numerics.py`, `goldens.pt` | correctness, per layer |
+| `test_normalisation.py` | fused / batched normalisation vs plain autograd |
+| `test_network_equivalence.py` | whole-network lock-step training equivalence with a conditioning control (`--only`, `--noise-floor`, `--warmup`, `--batch`) |
+| `test_amp.py` | fp32-ness and precision of the likelihood path under bf16/fp16 autocast, AMP training smoke test |
 | `../experiments/cnn_profile_claude.py` | flagged variant of `cnn_profile.py`: `-m {fused,coeff,original,fixed}`, `--compare`, `--no-trace`, and the layer geometry as CLI arguments |
 | `baseline.json`, `fused_v1.json`, `fused_v2.json` | raw measurements |
 
-Two switches for A/B measurement, both default `True`:
+Switches for A/B measurement, all default `True`:
 
 ```python
 escnn2.basissampler_singleblock.FUSE_LEARNABLE_BASIS   # basis-level (one GEMM)
+escnn2.basissampler_singleblock.FUSE_DIRECT_SUM        # direct-sum level (needs FUSE_COEFF)
+escnn2.basissampler_singleblock.OUT_OF_PLACE_ASSEMBLY  # out-of-place basis assembly
 escnn2.kernels.wignereckart_solver.FUSE_COEFF          # coeff-level
+escnn2.kernels.fouriernonliniearity.FUSE_NORMALISATION # batched single-node normalisation
 ```
 
 ### Measurement pitfalls found the hard way
@@ -284,40 +485,46 @@ escnn2.kernels.wignereckart_solver.FUSE_COEFF          # coeff-level
   argument of `SteerableCNN` exist for this.
 * Absolute ms drift between invocations (GPU clocks); compare modes measured in the
   same process, which is what `bench_network.py` does.
+* **One `.backward()` per step.** A micro-benchmark that calls `.backward()` once per
+  tiny sub-computation measures the fixed cost of entering the autograd engine, not
+  the sub-computation; this once made the normalisation look like 1.2 ms/layer.
+* **Check that "fixed" is fixed** (section 0 -- it wasn't, for the 3D net).
+* **TF32 in self-checks.** Anything that validates one contraction against an
+  equivalent one must disable TF32 first (see 3h).
 
 ---
 
 ## 6. Where to continue
 
-Ordered by expected value.
+Items 1-2 of the previous list (normalisation, backward node count) are done (3e). The
+3D net is no longer convolution-bound as previously claimed -- that was section 0.
+Ordered by expected value:
 
-1. **The softmax normalisation, ~0.31 ms per layer per iteration** — now the largest
-   learnable-specific cost, and multiplied by depth. It is ~14 tiny ops on an
-   18-element vector, so it is pure dispatch overhead. A `torch.compile` on
-   `FTSoftmaxNormalisation.normalise` (single static shape, called once per layer)
-   or a hand-written custom autograd `Function` should mostly remove it. Note
-   commit `11b1e9e` reverted an earlier `torch.compile` attempt on the *harmonics
-   contraction* — a much worse target (many shapes, hence
-   `torch._dynamo.config.cache_size_limit = 200`). This one is well-conditioned;
-   put it behind a flag and measure.
-2. **Backward through the expand path, ~0.95 ms vs 0.58 ms forward** — larger than the
-   forward and now the bigger half. Likely autograd engine overhead over many small
-   nodes. Folding normalisation + GEMM into one custom `Function` would cut node
-   count in both directions.
-3. **Share `T` across layers with identical structure.** `T` depends only on the
-   basis structure (reprs, points, `L`), *not* on the irrepmap's values, so layers
-   with different `layer_id` but the same shape could share one matrix. For a deep
-   net that cuts both the 108 MiB (`cnn2d`) of fused maps and most of the 6–36 s
-   build time. Needs a careful cache key.
-4. **Build time.** `T` costs `F` forward passes of the original path per layer
-   (first step 0.4–0.9 s; model construction 6 s for `cnn2d`, 36 s for `cnn3d`,
-   though most of that is escnn's own basis construction, which the fixed path pays
-   too). Could be cut by batching the probe over `f` instead of looping.
-5. **Raise or tune `DEFAULT_BUDGET_BYTES`.** With 95 GB available, 4 of `cnn3d`'s 6
-   samplers currently decline the basis-level map at the 512 MiB default. Worth
-   re-tuning, though the gain is small because `cnn3d` is convolution-bound.
-6. **`cnn3d` is now convolution-bound** (362 ms, same as fixed equivariance). Further
-   basis work will not help it; that would be a kernel/batching question instead.
+1. **The remaining 3D gap (31 vs 20 ms at batch 2).** Profile with
+   `profile_network.py --net cnn3d`. Part is the four direct-sum layers (one GEMV,
+   ~6 GEMMs + gathers each, forward and backward), part the two basis-level GEMVs
+   over 142 MiB of `T` (memory-bound: `T` is read in forward and again in backward).
+   It is a per-step constant of ~10 ms: 1.16× at batch 16, 1.05× at batch 64.
+2. **Fixed-cost syncs in escnn itself**, paid by fixed and learnable alike:
+   `FieldDropout` syncs even at `p=0` (`escnn/nn/modules/dropout/field.py:152,155`) and
+   `IIDBatchNorm3d` calls `torch.allclose` inside an `assert` every training step
+   (`batchnormalization/iid.py:265,270`): ~30 device→host syncs per `cnn3d` step. Not
+   patched because they live in the installed escnn; skipping a `p=0` dropout in the
+   network definitions, or running with `python -O` (which strips the asserts), would
+   remove most of them.
+3. **Basis-level vs direct-sum choice by cost, not only by budget.** Direct-sum is
+   within 1.25× of basis-level on 2D and equal on 3D at a fraction of the memory;
+   `T` for one `so3_profile` layer is 309 MiB. A smaller `DEFAULT_BUDGET_BYTES`
+   (e.g. 64 MiB) would cost little time and save a lot of memory on large models.
+4. **Share `T` / `W` across layers with identical structure.** Both depend only on the
+   basis structure (reprs, points, `L`), not on the irrepmap's values. Needs a careful
+   cache key.
+5. **Build time.** Model construction is 6 s (`cnn2d`) / 36 s (`cnn3d`), mostly escnn's
+   own basis construction for the learnable path (fixed builds in 1-2 s). On top, the
+   first training step builds the fused maps: 41 s in the 3D experiment of section 8
+   (`-L_out 4`), ~18% of a 25-epoch run, mostly the coeff-level probes (~72k reference
+   `coeff` calls: one probe per Fourier coefficient per irrep-pair block). Batching the
+   probe over the coefficients would cut that by ~`F`×.
 
 ### Not done / caveats
 
@@ -326,7 +533,141 @@ Ordered by expected value.
 * Only `learnable_eq=True` through `R2Conv`/`R3Conv` was benchmarked. `Linear`
   (0-dim base space) and `ImplicitConv` share `SingleBlockBasisSampler` and should
   benefit, but were not measured.
-* AMP was not exercised. The fused contraction deliberately runs in float32 outside
-  autocast; worth checking against a real AMP training run.
+* AMP: covered by `test_amp.py` (section 7), but not yet by a full AMP training run
+  of an experiment script.
+* Known, debug-switch-only: with `FUSE_LEARNABLE_BASIS=True` but `FUSE_COEFF=False`
+  (not a default combination), `cnn3d`'s `fts_in` gradients are wrong on the *first*
+  step only — an interaction between the lazy basis-level build and the reference
+  coeff path; steps after that agree. Pre-existing, reproduced with every round-2
+  change switched off. The default (both on) agrees with the original from step 0.
 * The deprecated classes in `wignereckart_solver.py` (`*OLD`, `*OLDOLD`) and
   `wignereckart_solver_old.py` were left untouched.
+
+---
+
+## 7. Precision and AMP
+
+**Recommendation: keep `fts_in` and the whole likelihood path in fp32, also under
+AMP** -- `fts_in → logits → softmax → z / identity_val → fts_out → basis`. The conv
+weights and activations can use bf16/fp16 under standard AMP as in any CNN.
+
+Why this path is special:
+
+* **Conditioning.** Nudging `fts_in` by one part in 1e7 moves the gradients by 5e-5 –
+  1.4e-4 (`test_network_equivalence.py`'s control), i.e. ~1000× amplification. bf16
+  stores values to ~4e-3 relative, fp16 to ~5e-4 -- four to five orders coarser than
+  fp32. (A crude extrapolation, since the response is not linear that far out, but it
+  says the gradients are very sensitive to how precisely these few numbers are held.)
+* **`identity_val` is a cancellation**, `L[e] − max(L)`, which the alignment loss drives
+  to zero. A difference of two nearly equal half-precision numbers is mostly rounding
+  error, so the alignment loss would push on noise.
+* **`z` and the KL terms** go through `exp(L − m)`, its mean and its log; small logit
+  errors shift the partition function directly.
+* **Small updates get lost.** 10-35 parameters per layer; an update below bf16's
+  spacing at that value rounds to nothing and the likelihood stops training. Standard
+  AMP keeps fp32 master weights; pure-bf16 parameter storage would not.
+* **It is free.** A few dozen floats and a handful of tiny ops per layer.
+
+**What matters under autocast is the computation, not only the storage.** Even with
+fp32 `fts_in`, autocast runs `mm`/`bmm`/`einsum`/1-D `@` in half precision. Now guarded
+with `torch.autocast(..., enabled=False)` (in both forward and backward where it is a
+custom Function): the basis-level GEMM (already), `_BatchedFTSoftmaxFn` and the
+reference normalisation, the coeff-level GEMM (`_CoeffFusionMixin._coeff_flat`), the
+direct-sum fusion, and `IrrepsMapFourierBLact.kl_divergence` -- the last one found by
+`test_amp.py`: unguarded, the KL terms were off by 4e-3 – 9e-3 (bf16) and the
+likelihood's auxiliary-loss gradient by up to 3e-3.
+
+**`test_amp.py` results** (all nets, both normalisation implementations): under bf16 and
+fp16 autocast `fts_out`, `z`, `identity_val`, the KL terms and the fused-map outputs are
+fp32 and match a pure-fp32 run to ≤3e-7; `fts_in.grad` is fp32 and finite; the filters
+themselves are bf16/fp16 (the conv trunk is, as intended, in half precision). A 20-step
+bf16 Adam run trains the likelihood (`fts_in` moves by ~0.2, loss falls on all nets).
+
+**What precision does not fix.** The ~1000× amplification is a conditioning property of
+these networks; fp32 keeps the starting error small but does not change it. Consistent
+with that, the *full* `fts_in.grad` under bf16 autocast differs from fp32 by ~1e-2 on
+the 2D nets and by 0.3 – 0.9 (relative) on `cnn3d`, because the gradient reaching the
+likelihood has passed through the half-precision trunk. The likelihood path is as exact
+as it can be; the gradient it receives is not.
+
+**Still to do / test:**
+
+1. ~~A real AMP training run~~ -- done, section 8. bf16 reproduces fp32's learnt
+   likelihoods; fp16 differs only through `GradScaler`'s skipped steps.
+2. A 2D AMP run, and longer / larger 3D runs (the 25-epoch OrganMNIST3D run is small).
+3. Gradient noise on `fts_in` under AMP could also be tempered with a larger
+   KL/alignment weight or a lower learning rate for the likelihood parameters (a
+   separate optimizer param group) -- a modelling choice, not an implementation one.
+4. Never store `fts_in` in half precision (e.g. `model.half()` / `model.bfloat16()`);
+   if a whole-model cast is ever needed, cast the `IrrepsMapFourierBLact` submodules
+   back to fp32 afterwards. `normalise_batched` casts its inputs to the grid matrices'
+   dtype, so the computation would still be fp32 if those stay fp32 -- but the
+   parameter updates would not be.
+
+---
+
+## 8. A real 3D AMP training run: `medical_mnist2d.py`
+
+`medical_mnist2d.py` has always trained with fp16 autocast + `GradScaler`
+(`USE_AMP = True`). It now takes `--amp {fp16,bf16,off}` (default `fp16`, the original
+behaviour; the scaler is only used for fp16) and `--save_stats PATH`, which writes
+per-epoch/per-step timings, data-loader wait, peak memory, accuracies, the `GradScaler`
+scale per step, and every layer's learnt likelihood (`fts_in`, `fts_out`, and the
+normalised density on the irrepmap's own group grid).
+
+Setup: OrganMNIST3D (971 training volumes, 28³), learnable SO(3), the script's defaults
+(25 epochs, batch 32, Adam 1e-3, `-L 2 -L_out 4`, KL 1 / 1, alignment 5), runs strictly
+sequential on one H100 with `nvidia-smi` sampled every 200 ms. A seed fixes
+initialisation and data order, so same-seed runs are paired. Needs `medmnist`, which is
+not in the venv (installed into a separate `--target` directory on `PYTHONPATH`).
+
+**Efficiency** (after 3j/3k; steady-state training step, epoch-first steps excluded):
+
+| run | step | samples/s | epoch (train) | peak alloc | GPU util (mean / when busy) | power |
+|---|---|---|---|---|---|---|
+| fp32 | 60.3 ms | 531 | 2.67 s | 5792 MiB | 22% / 43% | 171 W |
+| fp16 + GradScaler | 59.3 ms | 540 | 2.68 s | 5304 MiB | 20% / 40% | 164 W |
+| bf16 | 58.0 ms | 551 | 2.62 s | 5304 MiB | 21% / 42% | 167 W |
+| fp16, before 3j | 111 ms | 288 | 4.3 s | 3605 MiB | 21% / 35% | 158 W |
+
+* **AMP buys almost nothing here** (≤4% speed, 8% memory): the step is CPU/launch-bound
+  (the GPU is busy ~40% of the time even during training), the convs are small, and the
+  fused basis maps -- deliberately fp32 -- dominate memory, not activations.
+* **Training is ~30% of a run's wall time** (67 of 225 s). The one-off fused-map build on
+  the first step costs 41 s (most of it the coeff-level probes: ~72k reference
+  `coeff` calls at `-L_out 4`); startup, model construction, per-epoch evaluation and
+  logging the rest. The data loader never stalls (~1 ms wait per step).
+* The script itself syncs every step (`loss.item()`, `calc_accuracy`) and accumulates
+  the KL tensors into `running_kl_loss` with their graphs attached; minor at this size.
+
+**Learnt likelihoods.** Total-variation distance between the per-layer densities
+(0 = identical, 1 = disjoint), averaged over the 6 layers. For scale, the fp32 seed-1
+layers are at TV 0.04-0.11 from uniform.
+
+| comparison | mean TV |
+|---|---|
+| fp32 vs fp32, same seed (nondeterminism floor) | 0.001 |
+| fp32 seed 1 vs seed 2 (seed-to-seed) | 0.072 |
+| **bf16 vs fp32**, seed 1 / seed 2 | **0.004 / 0.005** |
+| fp16 vs fp32, seed 1 / seed 2 | 0.042 / 0.043 |
+| fp32 that skips exactly fp16's skipped steps vs fp32, seed 1 | 0.043 |
+| fp16 vs that skip-control, seed 1 | **0.003** |
+| bf16 vs fp32 before 3j (maps baked in bf16), seed 2 | 0.021 |
+
+* **bf16 reproduces fp32's learnt likelihoods** to within ~4× the nondeterminism floor
+  and ~15× below seed-to-seed variation.
+* **fp16's difference is entirely `GradScaler`, not precision.** The scaler starts at
+  2¹⁶ and skips the update on every overflow: steps 0, 1, 23, 50 (seed 1) and 0-3, 35
+  (seed 2) of 775. An fp32 run that skips exactly those steps reproduces fp16's
+  likelihoods to TV 0.003. Skipping the first updates shifts the whole trajectory, and
+  the learnt likelihood at 25 epochs is sensitive to the early trajectory (seed-to-seed
+  0.072). It is a perturbation within seed variance, not a bias -- but for paired
+  comparisons, prefer bf16, or `GradScaler(init_scale=2**10)` (or similar) to avoid the
+  early skips.
+* Baking the maps in half precision (before 3j) did measurably move the likelihoods
+  (bf16 seed 2: 0.021 → 0.005).
+* **Accuracy** is within seed noise everywhere: test accuracy at best validation
+  0.846-0.867 across all runs.
+
+Raw data: `--save_stats` files and `nvidia-smi` traces were kept in the session scratch
+directory; re-run with the command above to regenerate.

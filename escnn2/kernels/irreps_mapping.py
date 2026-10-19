@@ -9,7 +9,8 @@ from escnn.group import *
 from escnn.kernels.steerable_filters_basis import SteerableFiltersBasis
 from torch.nn.functional import normalize
 
-from .fouriernonliniearity import FTSoftmaxNormalisation, InvFourier
+from . import fouriernonliniearity as _fnl
+from .fouriernonliniearity import FTSoftmaxNormalisation, InvFourier, normalise_batched
 from escnn.group import o2_group, so2_group
 import time
 
@@ -20,6 +21,38 @@ def set_grad_flag(irrepsmap, _):
 
 
 set_grad_flag.recompute_ft = {}
+
+
+# InvFourier samplers used by get_distribution, shared by every irrepmap with the
+# same group, output bandlimit and grid. They hold only the constant matrix A, but
+# building one evaluates the representation at every grid element in Python --
+# ~23 s each for the 3D sphere grid, previously paid once per layer per run.
+_INV_FOURIER_CACHE = {}
+
+
+def _shared_inv_fourier(key, build):
+    if key not in _INV_FOURIER_CACHE:
+        _INV_FOURIER_CACHE[key] = build()
+    return _INV_FOURIER_CACHE[key]
+
+
+# Stacked grid matrices for a batch of irrepmaps normalised together. The set of
+# stale irrepmaps is the same every training step, so this is built once.
+_STACKED_CACHE = {}
+
+
+def _stacked_matrices(acts):
+    key = tuple((id(a), a.matrices_version()) for a in acts)
+    hit = _STACKED_CACHE.get(key)
+    if hit is None:
+        if len(_STACKED_CACHE) > 64:
+            _STACKED_CACHE.clear()
+        hit = (
+            torch.stack([a._stacked_A()[0] for a in acts]),
+            torch.stack([a.Ainv for a in acts]),
+        )
+        _STACKED_CACHE[key] = hit
+    return hit
 
 
 class IrrepsMapFourierBLact(torch.nn.Module):
@@ -168,7 +201,13 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         """
         if other is not None:
             assert isinstance(other, IrrepsMapFourierBLact)
+        # fp32 even under torch.autocast, which would run the dot products below in
+        # half precision: like the normalisation, the KL terms are part of the
+        # likelihood path (see benchmarks/README.md, "Precision and AMP").
+        with torch.autocast(device_type=self.fts_in.device.type, enabled=False):
+            return self._kl_divergence(other)
 
+    def _kl_divergence(self, other: "IrrepsMapFourierBLact") -> torch.Tensor:
         p_ll = self.fts_in.flatten()
         p_distr = self.fts_out
         log_zp = self.activation.z
@@ -322,25 +361,31 @@ class IrrepsMapFourierBLact(torch.nn.Module):
                         )
 
                     # Inverse Fourier function for the uniform sphere grid.
-                    self.inv_fourier_fn3d = InvFourier(
-                        self.act,
-                        irreps=self.out_irreps,
-                        channels=1,
-                        grid=grid_3d_ids + grid_3d,
-                        type=self.grid_type,
-                        parametrization="EV",
-                        N=n,
+                    self.inv_fourier_fn3d = _shared_inv_fourier(
+                        ("3d", str(self.group), tuple(self.out_irreps), n, n_theta),
+                        lambda: InvFourier(
+                            self.act,
+                            irreps=self.out_irreps,
+                            channels=1,
+                            grid=grid_3d_ids + grid_3d,
+                            type=self.grid_type,
+                            parametrization="EV",
+                            N=n,
+                        ),
                     )
 
                     # Inv_fourier for the seperate rotation angles.
-                    invfourier_fn = InvFourier(
-                        self.act,
-                        irreps=self.out_irreps,
-                        channels=1,
-                        grid=grid,
-                        type=self.grid_type,
-                        parametrization="XYZ",
-                        N=n,
+                    invfourier_fn = _shared_inv_fourier(
+                        ("axes", str(self.group), tuple(self.out_irreps), n),
+                        lambda: InvFourier(
+                            self.act,
+                            irreps=self.out_irreps,
+                            channels=1,
+                            grid=grid,
+                            type=self.grid_type,
+                            parametrization="XYZ",
+                            N=n,
+                        ),
                     )
                 # 2D case
                 else:
@@ -432,6 +477,68 @@ class IrrepsMapFourierBLact(torch.nn.Module):
                 f = f.reshape(3, -1)
             return f, elements, sphere_data
 
+    def _needs_refresh(self) -> bool:
+        # The third condition guards a silent-wrong-gradient case: if fts_out was
+        # last computed inside torch.no_grad() (an eval pass, a normalisation probe)
+        # the dirty flag was cleared along with it, so a subsequent training forward
+        # would reuse a detached fts_out and never propagate a gradient to fts_in.
+        if set_grad_flag.recompute_ft[self] or self._dev != self.fts_in.device:
+            return True
+        fts_out = getattr(self, "fts_out", None)
+        return (
+            torch.is_grad_enabled()
+            and self.fts_in.requires_grad
+            and fts_out is not None
+            and fts_out.grad_fn is None
+        )
+
+    def _refresh_fts(self):
+        """Recompute the normalised coefficients ``fts_out`` from ``fts_in``.
+
+        Every other irrepmap that is also stale and shares this one's grid layout
+        is refreshed in the same call: the normalisation is ~40 tiny ops per
+        likelihood, so one batched autograd node for the whole model (typically one
+        likelihood per layer) replaces dozens of separate ones. A peer refreshed
+        early serves its cached value when its own layer runs, exactly as it would
+        after refreshing itself. Peers whose outputs end up unused get no gradient
+        (see ``_BatchedFTSoftmaxFn``), so pulling one in has no side effects.
+        """
+        if not _fnl.FUSE_NORMALISATION:
+            peers = [self]
+            # Call the tensor-level core directly: wrapping this in a GeometricTensor
+            # only to unwrap it again costs more Python time than the arithmetic.
+            outs = [self.activation.normalise(self.fts_in.view(1, 1, -1))]
+        else:
+            key = self.activation.batch_key()
+            peers = [self] + [
+                im for im in set_grad_flag.recompute_ft
+                if im is not self
+                and im.fts_in.device == self.fts_in.device
+                and im.fts_in.dtype == self.fts_in.dtype
+                and im._needs_refresh()
+                and im.activation.batch_key() == key
+            ]
+            A_all, Ainv = _stacked_matrices([im.activation for im in peers])
+            outs = normalise_batched(
+                [im.activation for im in peers], [im.fts_in for im in peers], A_all, Ainv
+            )
+
+        for im, fts_out in zip(peers, outs):
+            # Remove cached maps
+            im.c = {}
+            im.psi_fts = {}
+            fts_out = fts_out.flatten()
+            if "fts_out" in im._buffers:
+                im._buffers["fts_out"] = fts_out
+            else:
+                im.register_buffer("fts_out", fts_out)
+            if hasattr(im.activation, "identity_val"):
+                im.shift_loss = -im.activation.identity_val
+            else:
+                im.shift_loss = torch.tensor(0)
+            set_grad_flag.recompute_ft[im] = False
+            im._dev = im.fts_in.device
+
     def get_fourier_transforms(
         self, psis: List[IrreducibleRepresentation]
     ) -> List[torch.Tensor]:
@@ -446,36 +553,8 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         """
         # Only recompute the normalization of the fts when update was performed
         # or device changed.
-        # The third condition guards a silent-wrong-gradient case: if fts_out was
-        # last computed inside torch.no_grad() (an eval pass, a normalisation probe)
-        # the dirty flag was cleared along with it, so a subsequent training forward
-        # would reuse a detached fts_out and never propagate a gradient to fts_in.
-        _stale_detached = (
-            torch.is_grad_enabled()
-            and self.fts_in.requires_grad
-            and getattr(self, "fts_out", None) is not None
-            and self.fts_out.grad_fn is None
-        )
-        if (
-            set_grad_flag.recompute_ft[self]
-            or self._dev != self.fts_in.device
-            or _stale_detached
-        ):
-            # Remove cached maps
-            self.c = {}
-            self.psi_fts = {}
-            # Compute normalized fts. Call the tensor-level core directly: wrapping
-            # this in a GeometricTensor only to unwrap it again costs more Python
-            # time (FieldType construction and equality checks) than the arithmetic,
-            # and this runs once per layer per parameter update.
-            fts_out = self.activation.normalise(self.fts_in.view(1, 1, -1))
-            self.register_buffer("fts_out", fts_out.flatten())
-            if hasattr(self.activation, "identity_val"):
-                self.shift_loss = -self.activation.identity_val
-            else:
-                self.shift_loss = torch.tensor(0)
-            set_grad_flag.recompute_ft[self] = False
-            self._dev = self.fts_in.device
+        if self._needs_refresh():
+            self._refresh_fts()
 
         fts_out = self.fts_out
         # Gather fts of psis

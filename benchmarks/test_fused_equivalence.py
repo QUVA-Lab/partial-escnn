@@ -39,16 +39,22 @@ TEST_CONFIGS = ["o2_small", "so2_small", "d8_small", "so3_small", "o2_profile", 
 
 # The two fusion levels are independent, so compare each against the original
 # per-irrep-pair reconstruction rather than against each other.
+# "assembly" is the out-of-place basis assembly (basissampler_singleblock._sample_kernel_basis);
+# "original" is escnn's in-place sampling with no fusion at all.
 MODES = {
-    "original": dict(basis=False, coeff=False),
-    "coeff-fused": dict(basis=False, coeff=True),
-    "basis-fused": dict(basis=True, coeff=True),
+    "original": dict(basis=False, coeff=False, assembly=False, ds=False),
+    "out-of-place": dict(basis=False, coeff=False, assembly=True, ds=False),
+    "coeff-fused": dict(basis=False, coeff=True, assembly=True, ds=False),
+    "direct-sum": dict(basis=False, coeff=True, assembly=True, ds=True),
+    "basis-fused": dict(basis=True, coeff=True, assembly=True, ds=True),
 }
 
 
 def run_once(cfg, name, mode, layer_id_offset):
     sbs.FUSE_LEARNABLE_BASIS = MODES[mode]["basis"]
     wes.FUSE_COEFF = MODES[mode]["coeff"]
+    sbs.OUT_OF_PLACE_ASSEMBLY = MODES[mode]["assembly"]
+    sbs.FUSE_DIRECT_SUM = MODES[mode]["ds"]
     model, in_type = build_model(cfg, learnable=True, layer_id_offset=layer_id_offset)
     set_deterministic_params(model, seed=0)
     model.train()
@@ -97,7 +103,7 @@ def main():
             cfg = CONFIGS[name]
             print(f"\n--- {name} ---")
             ref, _ = run_once(cfg, name, "original", layer_id_offset=2000 + 200 * i)
-            for j, mode in enumerate(["coeff-fused", "basis-fused"]):
+            for j, mode in enumerate(["out-of-place", "coeff-fused", "direct-sum", "basis-fused"]):
                 got, info = run_once(
                     cfg, name, mode, layer_id_offset=2050 + 200 * i + 50 * j
                 )
@@ -118,6 +124,8 @@ def main():
     finally:
         sbs.FUSE_LEARNABLE_BASIS = True
         wes.FUSE_COEFF = True
+        sbs.OUT_OF_PLACE_ASSEMBLY = True
+        sbs.FUSE_DIRECT_SUM = True
 
     if failures:
         print(f"\n{len(failures)} failure(s)")
