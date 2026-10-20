@@ -15,7 +15,7 @@ try:
 except ImportError:  # pragma: no cover - exercised only without torch_cluster
     torch_cluster = None
 
-__all__ = ["fps", "radius_edges", "downsample"]
+__all__ = ["fps", "radius_edges", "knn_edges", "downsample"]
 
 
 def fps(pos: torch.Tensor, batch: torch.Tensor, ratio: float, random_start: bool = False) -> torch.Tensor:
@@ -64,6 +64,25 @@ def radius_edges(pos: torch.Tensor, batch: torch.Tensor, centres: torch.Tensor,
         keep = torch.isfinite(vals)
         srcs.append(i_src[nn[keep]])
         dsts.append(i_dst[:, None].expand_as(nn)[keep])
+    return torch.stack([torch.cat(srcs), torch.cat(dsts)], dim=0)
+
+
+def knn_edges(pos_src: torch.Tensor, batch_src: torch.Tensor, pos_dst: torch.Tensor,
+              batch_dst: torch.Tensor, k: int) -> torch.Tensor:
+    """Edges ``(source in pos_src, target in pos_dst)`` from the ``k`` nearest source
+    points of every target (same cloud): e.g. to interpolate coarse features onto finer
+    points. Returns ``edge_index`` ``(2, m)`` with ``edge_index[1]`` indexing ``pos_dst``.
+    """
+    if torch_cluster is not None:
+        row, col = torch_cluster.knn(pos_src, pos_dst, k, batch_src, batch_dst)
+        return torch.stack([col, row], dim=0)
+    srcs, dsts = [], []
+    for b in torch.unique(batch_dst):
+        i_src = torch.nonzero(batch_src == b).flatten()
+        i_dst = torch.nonzero(batch_dst == b).flatten()
+        nn = torch.cdist(pos_dst[i_dst], pos_src[i_src]).topk(min(k, len(i_src)), dim=1, largest=False).indices
+        srcs.append(i_src[nn].reshape(-1))
+        dsts.append(i_dst[:, None].expand_as(nn).reshape(-1))
     return torch.stack([torch.cat(srcs), torch.cat(dsts)], dim=0)
 
 

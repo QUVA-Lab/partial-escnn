@@ -36,6 +36,9 @@ from util import (  # noqa: E402
     get_irrepsmaps,
     get_kl_loss,
     get_shift_loss,
+    get_class_function_loss,
+    make_optimizer,
+    drop_eq_grads,
     log_learned_equivariance,
     save_run_stats,
     set_seed,
@@ -96,6 +99,7 @@ def build_model(config, n_classes):
         L_out=config.L_out,
         normalise_basis=config.normalization,
         iteration=config.iteration,
+        activation=config.activation,
     ).to(DEVICE)
 
 
@@ -127,7 +131,7 @@ def train(config):
 
     amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "off": None}[config.amp]
     scaler = torch.amp.grad_scaler.GradScaler("cuda", enabled=config.amp == "fp16")
-    optimizer = torch.optim.Adam(model.parameters(), lr=config.lr)
+    optimizer = make_optimizer(model, irrepmaps, config.lr, config.eq_wd)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs)
 
     stats = dict(amp=config.amp, epochs=[], iter_ms=[], data_wait_ms=[])
@@ -150,7 +154,11 @@ def train(config):
                 shift_loss = get_shift_loss(irrepmaps)
                 total = (loss + config.alignment_loss * shift_loss
                          + config.kl_div * kl_loss + config.kl_uniform * kl_uniform)
+                if config.class_fn:
+                    total = total + config.class_fn * get_class_function_loss(irrepmaps)
             scaler.scale(total).backward()
+            if epoch < config.eq_warmup:
+                drop_eq_grads(irrepmaps)
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad(set_to_none=True)
@@ -185,6 +193,8 @@ def train(config):
 
     if config.save_stats:
         save_run_stats(config.save_stats, stats, irrepmaps, max_test_acc=best_acc)
+    if config.save_model:
+        torch.save({"state_dict": model.state_dict(), "config": dict(config.items())}, config.save_model)
     return best_acc
 
 
@@ -198,12 +208,16 @@ def main():
     p.add_argument("--no_norm", action="store_false", dest="normalization",
                    help="do not normalise the learnable bases")
     p.add_argument("-L", "--L_in", type=int, default=2)
-    p.add_argument("-L_out", "--L_out", type=int, default=2)
+    p.add_argument("-L_out", "--L_out", type=int, default=2,
+                   help="bandlimit of the normalised likelihood; 4 is recommended (at 2 peaked likelihoods are not "
+                        "densities; benchmarks/README.md section 12). Default 2 for reproducibility")
     p.add_argument("-kl", "--kl_div", type=float, default=1.0)
     p.add_argument("-kl_U", "--kl_uniform", type=float, default=1.0)
     p.add_argument("-align", "--alignment_loss", type=float, default=5.0)
     p.add_argument("-c", "--channels", type=int, default=4)
     p.add_argument("--max_freq", type=int, default=2)
+    p.add_argument("--activation", default="gated", choices=["gated", "fourier"],
+                   help="gated: exactly equivariant; fourier: FourierELU, only approximately")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--batch_size", type=int, default=32)
@@ -219,7 +233,22 @@ def main():
                    help="use the original KL estimator for every group (reproduces runs made before the fix; biased for SO(3)/O(3): see benchmarks/README.md section 11). Default: fine-grid quadrature for SO(3)/O(3), original estimator (exact there) for 2D and finite groups")
     p.add_argument("--save_stats", default=None,
                    help="write timings, peak memory and the learnt likelihoods to this file")
+    p.add_argument("--save_model", default=None, help="write the final state_dict and config to this file")
+    p.add_argument("--likelihood", default="grid", choices=["grid", "quadrature", "smoothed", "square"],
+                   help="normalisation of the learnt likelihoods (SO(3)/O(3)); see escnn2.kernels.irreps_mapping.LIKELIHOOD "
+                        "and benchmarks/README.md section 13")
+    p.add_argument("--eq_wd", type=float, default=0.0,
+                   help="decoupled weight decay on the likelihoods' Fourier coefficients (shrinks them towards uniform; "
+                        "not recommended by default, see benchmarks/README.md section 12)")
+    p.add_argument("--eq_warmup", type=int, default=0,
+                   help="keep the likelihoods fixed (uniform at init) for this many epochs; about 10-20%% of the "
+                        "epochs is recommended (benchmarks/README.md section 12)")
+    p.add_argument("--class_fn", type=float, default=0.0,
+                   help="weight of the penalty on the likelihoods' non-class-function part (conjugation-variant); "
+                        "experimental, was unstable in tests")
     args = p.parse_args()
+    import escnn2.kernels.irreps_mapping as irreps_mapping
+    irreps_mapping.LIKELIHOOD = args.likelihood
     if args.legacy_kl:
         import escnn2.kernels.irreps_mapping as irreps_mapping
         irreps_mapping.KL_ESTIMATOR = "legacy"

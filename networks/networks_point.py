@@ -1,29 +1,141 @@
-"""Steerable point-cloud classifier with an optionally learnable degree of equivariance.
+"""Steerable point-cloud networks with an optionally learnable degree of equivariance.
 
-PointNet++-style set abstraction built from :class:`escnn2.pointconv.R3PointConv`:
-every level picks centres by farthest-point sampling, connects each to the points
-within its radius and convolves from the points to the centres (``out_coords``),
-followed by batch norm and a Fourier non-linearity. A last convolution maps to
-invariant (trivial) fields, which are mean-pooled per cloud and classified by an MLP.
+Built from :class:`escnn2.pointconv.R3PointConv`, PointNet++-style:
+
+* **encoder** -- per level, centres by farthest-point sampling, edges from the points
+  within the level's radius to each centre, a bipartite convolution into the centres
+  (``out_coords``), batch norm and a gated non-linearity. A level with ratio 1 keeps
+  every point (no down-sampling; e.g. molecules).
+* :class:`SteerablePointNet` -- encoder, a last convolution to invariant (trivial)
+  fields, per-cloud pooling and an MLP: classification or regression.
+* :class:`SteerablePointSegNet` -- encoder plus a decoder that interpolates the coarse
+  features back onto the finer points (bipartite convolutions over k-nearest-neighbour
+  edges), concatenates the encoder's features of that level (skip connections), and ends
+  in per-point invariant fields and a per-point MLP: segmentation.
+
+Edge offsets are divided by the level's radius, so every filter lives on rings in
+[0, 1] (escnn's grid-unit defaults would leave small-radius filters frequency <= 1).
+Layer ids are consecutive (``id_generator``), as the KL regulariser expects.
 """
 
-from typing import Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import torch
 from escnn import nn
+from escnn.group import directsum
 from escnn.nn import FieldType, GeometricTensor
 
 from escnn2 import gspaces
 from escnn2.pointconv import R3PointConv
-from escnn2.pointconv.graph_utils import downsample, radius_edges
+from escnn2.pointconv.graph_utils import downsample, knn_edges, radius_edges
 
-__all__ = ["SteerablePointNet"]
+__all__ = ["SteerablePointNet", "SteerablePointSegNet"]
 
 GROUPS = {
     "SO3": gspaces.rot3dOnR3,
     "O3": gspaces.flipRot3dOnR3,
     "trivial": gspaces.trivialOnR3,
 }
+
+
+class _PointEncoder(torch.nn.Module):
+    """Shared construction: gspace, input type, conv / activation factories, encoder."""
+
+    def __init__(self, group, channels, levels, max_freq, act_L, n_rings, max_num_neighbors,
+                 learn_eq, one_eq, L_in, L_out, normalise_basis, iteration, in_scalars, use_normals,
+                 activation):
+        super().__init__()
+        assert activation in ("gated", "fourier"), activation
+        self.act_kind = activation
+        self.group_name = group
+        self.gspace = GROUPS[group]()
+        self.levels = [tuple(lv) for lv in levels]
+        self.max_num_neighbors = max_num_neighbors
+        self.act_L = act_L
+        self._layer = 0
+        one = bool(one_eq)
+        self._id = lambda layer: layer * (not one) + 100 * iteration  # noqa: E731
+        rings = torch.linspace(0, 1, n_rings).tolist()
+        sigma = 0.6 / (n_rings - 1)
+        self._conv_kw = dict(rings=rings, sigma=sigma, learnable_eq=learn_eq,
+                             normalise_basis=normalise_basis, L=L_in, L_out=L_out)
+        self._max_freq = max_freq
+
+        G = self.gspace.fibergroup
+        reprs = [self.gspace.trivial_repr] * (1 + in_scalars)
+        if use_normals:
+            reprs += ([self.gspace.trivial_repr] * 3 if group == "trivial" else [G.standard_representation()])
+        self.in_type = FieldType(self.gspace, reprs)
+        self.use_normals = use_normals
+
+        self.convs = torch.nn.ModuleList()
+        self.norms = torch.nn.ModuleList()
+        self.acts = torch.nn.ModuleList()
+        t = self.in_type
+        self.level_types = [t]
+        for k in range(len(self.levels)):
+            act = self.activation(channels * 2 ** k)
+            self.convs.append(self.conv(t, act.in_type))
+            self.norms.append(nn.IIDBatchNorm1d(act.in_type))
+            self.acts.append(act)
+            t = act.out_type
+            self.level_types.append(t)
+
+    def conv(self, in_type: FieldType, out_type: FieldType) -> R3PointConv:
+        """A convolution with the next layer id."""
+        f = self._max_freq
+        layer = R3PointConv(in_type, out_type, frequencies_cutoff=lambda r: f * r,
+                            layer_id=self._id(self._layer), **self._conv_kw)
+        self._layer += 1
+        return layer
+
+    def activation(self, c: int) -> nn.EquivariantModule:
+        """``c`` fields of the irreps up to ``act_L``. "gated": each irrep times a sigmoid of
+        its own invariant gate (exactly equivariant); "fourier": a FourierELU on a 40-point
+        grid, only approximately equivariant -- enough leakage for a fixed-equivariance
+        network to learn orientation-dependent labels."""
+        if self.group_name == "trivial":
+            return nn.ELU(FieldType(self.gspace, [self.gspace.trivial_repr] * (c * 10)))
+        G = self.gspace.fibergroup
+        irreps = G.bl_irreps(self.act_L)
+        if self.act_kind == "fourier":
+            return nn.FourierELU(self.gspace, c, irreps=irreps, type="thomson", N=40)
+        field = directsum([G.trivial_representation] * len(irreps) + [G.irrep(*i) for i in irreps])
+        return nn.GatedNonLinearityUniform(FieldType(self.gspace, [field] * c))
+
+    def input_tensor(self, pos, batch, normal=None, scalars=None) -> GeometricTensor:
+        feats = [torch.ones_like(pos[:, :1])]
+        if scalars is not None:
+            feats.append(scalars.to(pos.dtype))
+        if self.use_normals:
+            assert normal is not None, "this network takes surface normals"
+            feats.append(normal)
+        return GeometricTensor(torch.cat(feats, 1), self.in_type, pos)
+
+    def encode(self, x: GeometricTensor, pos, batch) -> List[Tuple[GeometricTensor, torch.Tensor, torch.Tensor]]:
+        """Features, positions and cloud indices at the input and after every level."""
+        out = [(x, pos, batch)]
+        for (ratio, r), conv, norm, act in zip(self.levels, self.convs, self.norms, self.acts):
+            if ratio < 1:
+                _, pos_c, batch_c, edge_index = downsample(pos, batch, ratio, r, self.max_num_neighbors)
+                delta = (pos[edge_index[0]] - pos_c[edge_index[1]]) / r
+                x = conv(x, edge_index, edge_delta=delta, out_coords=pos_c)
+            else:
+                pos_c, batch_c = pos, batch
+                edge_index = radius_edges(pos, batch, pos, batch, r, self.max_num_neighbors)
+                delta = (pos[edge_index[0]] - pos[edge_index[1]]) / r
+                x = conv(x, edge_index, edge_delta=delta)
+            x = act(norm(x))
+            pos, batch = pos_c, batch_c
+            out.append((x, pos, batch))
+        return out
+
+
+def _pool(x: torch.Tensor, batch: torch.Tensor, n: int, mode: str) -> torch.Tensor:
+    pooled = torch.zeros(n, x.shape[1], dtype=x.dtype, device=x.device).index_add_(0, batch, x)
+    if mode == "mean":
+        pooled = pooled / torch.bincount(batch, minlength=n).clamp(min=1).to(x.dtype)[:, None]
+    return pooled
 
 
 class SteerablePointNet(torch.nn.Module):
@@ -45,112 +157,166 @@ class SteerablePointNet(torch.nn.Module):
         normalise_basis: bool = True,
         iteration: int = 0,
         dropout: float = 0.3,
+        in_scalars: int = 0,
+        use_normals: bool = True,
+        pool: str = "mean",
+        final_radius: Optional[float] = None,
+        activation: str = "gated",
+        head_bn: bool = True,
     ):
         """
         Args:
             group: symmetry group of the convolutions ("SO3", "O3" or "trivial")
-            n_classes: number of classes
-            channels: number of Fourier fields after the first level (doubled per level)
-            levels: ``(fps ratio, radius)`` per set-abstraction level; radii are in the
-                    units of the (unit-sphere normalised) input clouds
+            n_classes: number of outputs (classes, or regression targets)
+            channels: number of fields after the first level (doubled per level)
+            levels: ``(fps ratio, radius)`` per level; ratio 1 keeps every point
             max_freq: maximum frequency of the filters, reached at the outer ring
-            act_L: bandlimit of the Fourier non-linearities' fields
+            act_L: bandlimit of the non-linearities' fields
             n_rings: number of rings of the filters (equally spaced over the radius)
             final_channels: invariant channels of the last convolution
             max_num_neighbors: neighbours per centre in the radius graphs
             learn_eq, one_eq, L_in, L_out, normalise_basis, iteration: as for the CNNs in
-                    networks/networks_cnn.py (``iteration`` offsets the layer ids by
-                    100 per value, so repeated runs in one process do not share
-                    likelihoods)
+                    networks/networks_cnn.py (``iteration`` offsets the layer ids by 100)
+            in_scalars: number of invariant per-point input features (besides a constant)
+            use_normals: whether surface normals are an input (a vector field)
+            pool: per-cloud pooling of the invariant fields, "mean" or "sum"
+            final_radius: radius of the last convolution (default 1.5 x the last level's)
+            activation: "gated" (exactly equivariant) or "fourier" (FourierELU, approximately)
+            head_bn: batch norm after the head's first linear layer
         """
         super().__init__()
-        self.gspace = GROUPS[group]()
-        G = self.gspace.fibergroup
-        self.levels = list(levels)
-        self.max_num_neighbors = max_num_neighbors
-        id_generator = lambda layer: layer * (not one_eq) + 100 * iteration  # noqa: E731
-
-        # Filters live on rings in [0, 1]; edge offsets are divided by the level's radius.
-        rings = torch.linspace(0, 1, n_rings).tolist()
-        sigma = 0.6 / (n_rings - 1)
-
-        def conv(in_type: FieldType, out_type: FieldType, layer: int) -> R3PointConv:
-            return R3PointConv(
-                in_type, out_type,
-                rings=rings,
-                sigma=sigma,
-                frequencies_cutoff=lambda r: max_freq * r,
-                learnable_eq=learn_eq,
-                normalise_basis=normalise_basis,
-                layer_id=id_generator(layer),
-                L=L_in,
-                L_out=L_out,
-            )
-
-        # input: a constant 1 and the surface normal
-        if group == "trivial":
-            in_reprs = [self.gspace.trivial_repr] * 4
-        else:
-            in_reprs = [self.gspace.trivial_repr, G.standard_representation()]
-        self.in_type = FieldType(self.gspace, in_reprs)
-
-        self.convs = torch.nn.ModuleList()
-        self.norms = torch.nn.ModuleList()
-        self.acts = torch.nn.ModuleList()
-        t = self.in_type
-        for k, _ in enumerate(self.levels):
-            c = channels * 2 ** k
-            if group == "trivial":
-                act = nn.ELU(FieldType(self.gspace, [self.gspace.trivial_repr] * (c * 10)))
-            else:
-                act = nn.FourierELU(self.gspace, c, irreps=G.bl_irreps(act_L), type="thomson", N=40)
-            self.convs.append(conv(t, act.in_type, k))
-            self.norms.append(nn.IIDBatchNorm1d(act.in_type))
-            self.acts.append(act)
-            t = act.out_type
-
+        self.encoder = _PointEncoder(group, channels, levels, max_freq, act_L, n_rings, max_num_neighbors,
+                                     learn_eq, one_eq, L_in, L_out, normalise_basis, iteration,
+                                     in_scalars, use_normals, activation)
+        self.gspace, self.in_type = self.encoder.gspace, self.encoder.in_type
+        self.pool = pool
         self.out_type = FieldType(self.gspace, [self.gspace.trivial_repr] * final_channels)
-        self.final_radius = self.levels[-1][1] * 1.5
-        self.final_conv = conv(t, self.out_type, len(self.levels))
+        self.final_radius = final_radius or self.encoder.levels[-1][1] * 1.5
+        self.final_conv = self.encoder.conv(self.encoder.level_types[-1], self.out_type)
         self.head = torch.nn.Sequential(
             torch.nn.Linear(final_channels, 128),
-            torch.nn.BatchNorm1d(128),
+            torch.nn.BatchNorm1d(128) if head_bn else torch.nn.Identity(),
             torch.nn.ReLU(),
             torch.nn.Dropout(dropout),
             torch.nn.Linear(128, n_classes),
         )
 
-    def forward(self, pos: torch.Tensor, normal: torch.Tensor, batch: torch.Tensor,
-                n_clouds: Optional[int] = None) -> torch.Tensor:
+    def forward(self, pos: torch.Tensor, normal: Optional[torch.Tensor], batch: torch.Tensor,
+                n_clouds: Optional[int] = None, scalars: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
         Args:
             pos: ``(N, 3)`` points of all clouds in the batch
-            normal: ``(N, 3)`` surface normals
+            normal: ``(N, 3)`` surface normals (``None`` if ``use_normals=False``)
             batch: ``(N,)`` cloud index of every point
             n_clouds: number of clouds (``batch.max() + 1``; pass it to avoid a sync)
+            scalars: ``(N, in_scalars)`` invariant per-point features
 
         Returns:
-            logits, ``(n_clouds, n_classes)``
+            ``(n_clouds, n_classes)``
         """
-        feats = torch.cat([torch.ones_like(pos[:, :1]), normal], dim=1)
-        x = GeometricTensor(feats, self.in_type, pos)
-
-        for (ratio, r), conv, norm, act in zip(self.levels, self.convs, self.norms, self.acts):
-            _, pos_c, batch_c, edge_index = downsample(pos, batch, ratio, r, self.max_num_neighbors)
-            delta = (pos[edge_index[0]] - pos_c[edge_index[1]]) / r
-            x = conv(x, edge_index, edge_delta=delta, out_coords=pos_c)
-            x = act(norm(x))
-            pos, batch = pos_c, batch_c
-
+        x = self.encoder.input_tensor(pos, batch, normal, scalars)
+        x, pos, batch = self.encoder.encode(x, pos, batch)[-1]
         r = self.final_radius
-        edge_index = radius_edges(pos, batch, pos, batch, r, self.max_num_neighbors)
+        edge_index = radius_edges(pos, batch, pos, batch, r, self.encoder.max_num_neighbors)
         delta = (pos[edge_index[0]] - pos[edge_index[1]]) / r
         x = self.final_conv(x, edge_index, edge_delta=delta)
-
-        # invariant fields -> mean over each cloud
         if n_clouds is None:
             n_clouds = int(batch.max().item()) + 1
-        pooled = torch.zeros(n_clouds, x.tensor.shape[1], dtype=x.tensor.dtype, device=x.tensor.device)
-        pooled.index_add_(0, batch, x.tensor)
-        counts = torch.bincount(batch, minlength=n_clouds).clamp(min=1).to(pooled.dtype)
-        return self.head(pooled / counts[:, None])
+        return self.head(_pool(x.tensor, batch, n_clouds, self.pool))
+
+
+class SteerablePointSegNet(torch.nn.Module):
+    def __init__(
+        self,
+        group: str = "SO3",
+        n_parts: int = 50,
+        n_categories: int = 0,
+        channels: int = 4,
+        levels: Sequence[Tuple[float, float]] = ((0.25, 0.1), (0.25, 0.2), (0.25, 0.4)),
+        max_freq: int = 2,
+        act_L: int = 1,
+        n_rings: int = 3,
+        final_channels: int = 64,
+        max_num_neighbors: int = 32,
+        knn: int = 3,
+        learn_eq: bool = False,
+        one_eq: bool = False,
+        L_in: int = 2,
+        L_out: int = 2,
+        normalise_basis: bool = True,
+        iteration: int = 0,
+        dropout: float = 0.3,
+        use_normals: bool = True,
+        activation: str = "gated",
+    ):
+        """
+        Per-point classification (part segmentation). Arguments as for
+        :class:`SteerablePointNet`, plus ``n_parts`` (outputs per point),
+        ``n_categories`` (if > 0, a one-hot object category is appended to every point's
+        invariant features before the head, as is standard for ShapeNetPart) and ``knn``
+        (coarse neighbours each finer point interpolates from in the decoder).
+        """
+        super().__init__()
+        enc = self.encoder = _PointEncoder(group, channels, levels, max_freq, act_L, n_rings,
+                                           max_num_neighbors, learn_eq, one_eq, L_in, L_out,
+                                           normalise_basis, iteration, 0, use_normals, activation)
+        self.gspace, self.in_type = enc.gspace, enc.in_type
+        self.knn = knn
+        n = len(enc.levels)
+        # decoder, coarsest to finest: interpolate level l+1 onto the points of level l,
+        # concatenate level l's encoder features, mix them with a same-level convolution
+        self.up_convs = torch.nn.ModuleList()
+        self.mix_convs = torch.nn.ModuleList()
+        self.dec_norms = torch.nn.ModuleList()
+        self.dec_acts = torch.nn.ModuleList()
+        t = enc.level_types[n]
+        for l in range(n - 1, -1, -1):
+            c = channels * 2 ** max(l - 1, 0)
+            up_act = enc.activation(c)
+            self.up_convs.append(enc.conv(t, up_act.in_type))
+            cat = up_act.in_type + enc.level_types[l]
+            if l > 0:
+                act = enc.activation(c)
+                self.mix_convs.append(enc.conv(cat, act.in_type))
+                self.dec_norms.append(nn.IIDBatchNorm1d(act.in_type))
+                self.dec_acts.append(act)
+                t = act.out_type
+            else:
+                self.out_type = FieldType(self.gspace, [self.gspace.trivial_repr] * final_channels)
+                self.mix_convs.append(enc.conv(cat, self.out_type))
+        self.n_categories = n_categories
+        self.head = torch.nn.Sequential(
+            torch.nn.Linear(final_channels + n_categories, 128),
+            torch.nn.BatchNorm1d(128),
+            torch.nn.ReLU(),
+            torch.nn.Dropout(dropout),
+            torch.nn.Linear(128, n_parts),
+        )
+
+    def forward(self, pos: torch.Tensor, normal: Optional[torch.Tensor], batch: torch.Tensor,
+                category: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Per-point logits ``(N, n_parts)``; ``category`` ``(n_clouds,)`` if ``n_categories``."""
+        enc = self.encoder
+        x0 = enc.input_tensor(pos, batch, normal)
+        feats = enc.encode(x0, pos, batch)
+        n = len(enc.levels)
+        x, p_c, b_c = feats[n]
+        for i, l in enumerate(range(n - 1, -1, -1)):
+            skip, p_f, b_f = feats[l]
+            r_up = enc.levels[l][1]                     # radius of the coarser level l+1's edges
+            edge_index = knn_edges(p_c, b_c, p_f, b_f, self.knn)
+            delta = (p_c[edge_index[0]] - p_f[edge_index[1]]) / r_up
+            up = self.up_convs[i](x, edge_index, edge_delta=delta, out_coords=p_f)
+            cat = nn.tensor_directsum([up, skip])
+            r = enc.levels[max(l - 1, 0)][1]
+            ei = radius_edges(p_f, b_f, p_f, b_f, r, enc.max_num_neighbors)
+            d = (p_f[ei[0]] - p_f[ei[1]]) / r
+            x = self.mix_convs[i](cat, ei, edge_delta=d)
+            if l > 0:
+                x = self.dec_acts[i](self.dec_norms[i](x))
+            p_c, b_c = p_f, b_f
+        h = x.tensor
+        if self.n_categories:
+            assert category is not None
+            h = torch.cat([h, torch.nn.functional.one_hot(category[batch], self.n_categories).to(h.dtype)], 1)
+        return self.head(h)
