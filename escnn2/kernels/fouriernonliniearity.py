@@ -85,7 +85,12 @@ class _BatchedFTSoftmaxFn(torch.autograd.Function):
         ctx.save_for_backward(L_all, y, m, m_id, A_all, Ainv)
         ctx.n_grid, ctx.id_ind, ctx.has_id, ctx.n = n_grid, id_ind, has_id, n
         ctx.set_materialize_grads(False)
-        return (*out.unbind(0), *z.view(n).unbind(0), *idv.view(n).unbind(0))
+        # Independent tensors, not views of one output: fts_out becomes a registered
+        # buffer of each irrepmap, and load_state_dict copies into buffers in place,
+        # which autograd forbids for views returned by a multi-output Function.
+        return (*(o.clone() for o in out.unbind(0)),
+                *(t.clone() for t in z.view(n).unbind(0)),
+                *(t.clone() for t in idv.view(n).unbind(0)))
 
     @staticmethod
     @torch.autograd.function.once_differentiable

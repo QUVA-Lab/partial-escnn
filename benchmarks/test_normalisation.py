@@ -137,6 +137,24 @@ def main():
                         ok = False
                         print(f"[FAIL] {name} batched row {k} loss={wname} {l}={e:.1e}")
 
+    # Regression: the batched outputs become each irrepmap's fts_out buffer, and
+    # load_state_dict copies into buffers in place; that must not hit autograd's
+    # "view of a multi-output Function modified in place" error on the next forward.
+    from escnn.group import so3_group
+    from escnn2.kernels.irreps_mapping import IrrepsMapFourierBLact, _RECOMPUTE_FT
+    ims = torch.nn.ModuleList([IrrepsMapFourierBLact(88000 + i, so3_group(), L=2, L_out=2) for i in range(3)])
+    for im in ims:
+        im.get_fourier_transforms([])
+    try:
+        ims.load_state_dict({k: v.clone() for k, v in ims.state_dict().items()})
+        for im in ims:
+            _RECOMPUTE_FT[im] = False
+            im.get_fourier_transforms([])
+        print("load_state_dict into batched fts_out buffers: OK")
+    except RuntimeError as e:
+        ok = False
+        print(f"[FAIL] load_state_dict into batched fts_out buffers: {str(e)[:100]}")
+
     print(f"{n_cmp} comparisons, worst rel err {worst:.2e}")
     print("PASS" if ok else "FAIL")
     return 0 if ok else 1

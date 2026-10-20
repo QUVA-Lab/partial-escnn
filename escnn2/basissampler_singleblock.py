@@ -350,9 +350,14 @@ class SingleBlockBasisSampler(torch.nn.Module, BasisManager):
         ds = None
         if (len(self._irrepmaps) == 1 and isinstance(self.basis, SteerableKernelBasis)
                 and hasattr(self.basis, "_slices")):
-            self._sample_basis(points)  # populates the harmonics cache for `points`
-            assert self._harmonics_cache is not None
-            harmonics = self._harmonics_cache[1]
+            key = getattr(self, "_probe_key", None)
+            if key is not None and points is key:
+                # point convolutions: the harmonic probe stands in for the harmonics
+                harmonics = self._probe_harmonics()
+            else:
+                self._sample_basis(points)  # populates the harmonics cache for `points`
+                assert self._harmonics_cache is not None
+                harmonics = self._harmonics_cache[1]
             ds = build_fused_direct_sum(
                 self.basis, points, harmonics,
                 lambda: _sample_kernel_basis(self.basis, points, harmonics),

@@ -16,6 +16,8 @@
 6. AMP: under bf16 autocast the basis stays fp32 and maps built under autocast equal
    fp32-built ones
 7. layer ids: grid and point convolutions get disjoint automatic ids
+8. direct-sum fusion on the probe: with the basis-level map over budget (as for the
+   larger O(3) bases) the factorised layer still matches escnn's per-edge path
 """
 
 import sys
@@ -307,10 +309,41 @@ def test_layer_ids(chk):
     chk(len(set(ids)) == 3, "automatic ids of grid and point convs are disjoint", str(ids))
 
 
+def test_direct_sum_probe(chk):
+    print("8. direct-sum fusion on the probe (basis-level map over budget)")
+    import escnn2.fused_basis as fb
+    saved = fb.build_fused_basis.__defaults__
+    fb.build_fused_basis.__defaults__ = (0,)          # budget 0: always decline
+    try:
+        torch.manual_seed(8)
+        for name, mk in (("R3 SO3", g2.rot3dOnR3), ("R3 O3", g2.flipRot3dOnR3)):
+            gs = mk()
+            in_t, out_t = types(gs)
+            conv = R3PointConv(in_t, out_t, width=1.0, n_rings=3, learnable_eq=True,
+                               layer_id=lid(), L=2, L_out=2).to(DEV)
+            perturb(conv)
+            pos = torch.randn(120, 3, device=DEV)
+            ei = torch.nonzero(torch.cdist(pos, pos) < 1.0).T.contiguous()
+            x = GeometricTensor(torch.randn(120, in_t.size, device=DEV), in_t, pos)
+            outs = []
+            for flag in (True, False):
+                rdp.FACTORISED_POINTCONV = flag
+                outs.append(conv(x, ei).tensor.detach())
+            rdp.FACTORISED_POINTCONV = True
+            blocks = [getattr(conv.basissampler, f"block_sampler_{io}")
+                      for io in conv.basissampler._representations_pairs]
+            n_ds = sum(b._fused_ds not in (None, False) for b in blocks)
+            e = rel(*outs)
+            chk(e < 1e-5 and n_ds == len(blocks), f"{name}: factorised (direct-sum) vs propagate",
+                f"rel err {e:.1e}, direct-sum fused {n_ds}/{len(blocks)} blocks")
+    finally:
+        fb.build_fused_basis.__defaults__ = saved
+
+
 def main():
     chk = Checker()
     for t in (test_probe_identity, test_factorised, test_escnn_parity, test_equivariance,
-              test_no_rebuild, test_amp, test_layer_ids):
+              test_no_rebuild, test_amp, test_layer_ids, test_direct_sum_probe):
         t(chk)
     print("PASS" if chk.ok else "FAIL")
     return 0 if chk.ok else 1
