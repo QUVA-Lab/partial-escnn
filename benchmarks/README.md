@@ -832,7 +832,9 @@ learnable layer costs the same as the fixed one.
 
 **Network and training.** `networks/networks_point.py::SteerablePointNet`
 (farthest-point-sampled centres + radius graphs, `escnn2/pointconv/graph_utils.py`;
-bipartite convolutions into the centres; `IIDBatchNorm1d` + `FourierELU`; a last
+bipartite convolutions into the centres; `IIDBatchNorm1d` + a gated non-linearity
+(`GatedNonLinearityUniform`; `activation="fourier"` gives the original `FourierELU`, see
+section 12); a last
 convolution to invariant fields, mean pooling, MLP head; input fields a constant and the
 surface normal) and `experiments/modelnet_points.py` (conventions of
 `medical_mnist2d.py`; PyTorch Geometric's `ModelNet` with per-epoch point sampling;
@@ -867,7 +869,9 @@ unless noted; test accuracy at the last epoch on aligned and on SO(3)-rotated te
   the architecture is invariant to 4.8e-4 (relative logit change under random rotations,
   at initialisation; 8e-5 with a 200-point FourierELU grid instead of 40): the
   grid-based non-linearity is the main approximation and its error grows with training.
-  Not investigated further.
+  Investigated in section 12: it is enough leakage for a "fixed" network to learn
+  orientation-dependent labels, so the point networks now default to a gated
+  non-linearity (exactly equivariant). The runs in this table used `FourierELU`.
 * **The KL regulariser went negative for these runs** (−4 to −8.7 for the aligned runs'
   layers): investigated and fixed in section 11. The runs above used the legacy
   estimator; with the fix the aligned-training likelihoods no longer collapse.
@@ -969,4 +973,271 @@ coefficients the *kernels* use -- for strongly peaked likelihoods (`fts_out[0]` 
 instead of 1 above). With the corrected KL the likelihoods stay moderate, where this is
 small, but a denser normalisation grid (it is `N = 2·dim` of the band-limited regular
 representation, 71 points for SO(3) at L=2) would be the principled fix. It changes the
-model's definition, so it was left alone.
+model's definition, so it was left alone. Section 12 measures the effect on the
+likelihood the layers actually use and finds that `-L_out 4` (with `-L 2`) largely fixes it.
+
+
+---
+
+## 12. The learnt degree of O(3) equivariance on 3D tasks: findings and recommended setup
+
+Runs from 2026-10-20 on MedMNIST3D (`medical_mnist2d.py`, 3D CNNs), ModelNet10/40
+(`modelnet_points.py`), and ShapeNet part segmentation, QM9 and two synthetic tasks
+(`point_tasks.py`), all learnable O(3) (`-g O3 --learn_eq`, KL 1 / 1, alignment 5, bf16).
+The analysis scripts, per-run tables and an HTML report with sphere plots live outside the
+repo in `/gpfs/work3/1/hpmlprjs/partial_escnn/analysis` (README there; `sbatch
+run_analysis.sh` regenerates everything from `/gpfs/work3/1/hpmlprjs/partial_escnn/runs`).
+
+### Recommended setup
+
+| setting | recommendation | why (details below) |
+|---|---|---|
+| non-linearity of point networks | gated (`--activation gated`, the default) | `FourierELU` on a 40-point grid leaks enough non-equivariance that a "fixed" O(3) network learns orientation labels |
+| `-L` / `-L_out` | `-L 2 -L_out 4` (pass `-L_out 4` to `point_tasks.py` / `modelnet_points.py`, whose default is 2; `medical_mnist2d.py` already uses 4) | at `L_out 2` the likelihood the layers use is not a density for peaked layers; `L_out 6` gave nothing more on ModelNet10 |
+| `--eq_warmup` | about 10–20% of the epochs | removes symmetry breaking that the task does not need (SO(3)-augmented data, QM9) without costing accuracy where breaking helps |
+| `--eq_wd` | 0 (off) | shrinks every likelihood towards uniform but does not separate useful from useless breaking |
+| `--class_fn` | 0 (off) | removes the arbitrary axis, but one run diverged (λ(e) = 78) |
+| KL estimator | the default (`auto`, quadrature for SO(3)/O(3)) | section 11 |
+| width (`-c`) | 16 when comparing with fixed equivariance | with 4 channels the fixed baseline is weak, inflating the learnable-over-fixed gap |
+
+The defaults of the scripts were left unchanged so earlier runs stay reproducible.
+
+**Interpreting the learnt likelihood:**
+- **Exact density versus λ_eff.** Read λ through the exact, Haar-normalised density
+  exp(A·`fts_in`) / mean, and check that λ_eff = A·`fts_out` (what the layers use) agrees:
+  mass ≈ 1, no negative values.
+- **eq(h) = 1 − TV(λ, λ(h⁻¹·)).** This measures the degree of equivariance to an element h:
+  a layer is exactly h-equivariant iff λ(h⁻¹g) = λ(g). Report it for small and large
+  rotations, mirrors and the inversion. The share of mass on the reflection half alone is
+  misleading (it stays 0.5 while reflection equivariance is broken).
+- **Compare λ within one architecture.** How far λ moves depends on how cheaply the rest of
+  the network amplifies a small symmetry-breaking signal, not only on what the task needs.
+  Pair it with a functional check (the change of the features under rotation, relative to
+  their spread over samples).
+- **The axis is often arbitrary.** A preferred rotation axis is only meaningful if it is
+  reproducible across seeds: on rotation-symmetric data the loss is invariant under
+  conjugating λ, so a one-axis λ picks its axis at random.
+
+### Findings
+
+**1. `FourierELU` broke the "fixed" baseline.**
+- *Symptom.* A fixed O(3) `SteerablePointNet` reached 100% on `synthetic_orient`, whose label
+  is an orientation (chance 33%), and the learnable runs then kept λ uniform.
+- *Cause.* At initialisation the logits changed under rotation by as much as they vary
+  between clouds (relative 3e-3). The convolutions alone are invariant to 1e-7; the leak is
+  the 40-point `FourierELU` (5× smaller at 200 points).
+- *Fix.* With `GatedNonLinearityUniform` the networks are invariant to 1e-6–2e-5 of the
+  output spread, and the fixed network is at chance.
+
+**2. Results per dataset** (first round: 4 channels, `-L_out 2`, gated, no warm-up). Test
+metric for fixed → learnable (two seeds); min eq(rot 90°) over the layers:
+
+| task | fixed O(3) | learnable O(3) | rotated test (learnable) | eq(rot 90°), first → least equivariant layer |
+|---|---|---|---|---|
+| synthetic orient (label = rod axis) | 0.33 | 1.00 | – | 0.99 → 0.98 |
+| synthetic chiral (label = handedness) | 0.51 (SO(3): 0.85) | 0.89 / 0.75 | – | 0.86 → 0.81 |
+| ModelNet10 | 0.75 | 0.91 / 0.92 | 0.18 | 0.89 → 0.82 |
+| ModelNet40 | 0.66 | 0.87 | 0.12 | 0.80 → 0.62 |
+| ShapeNet (instance mIoU) | 0.56 | 0.72 | 0.28 | 0.73 → 0.50 |
+| QM9 gap (MAE meV, lower is better) | 213 | 271 / 292 | 308 / 328 | 0.68 → 0.51 |
+| OrganMNIST3D | 0.51 | 0.83 / 0.91 | – | 0.93 → 0.86 |
+| Nodule / Adrenal / Fracture MNIST3D | 0.85 / 0.77 / 0.50 | same | – | ≥ 0.94 |
+| Vessel / Synapse MNIST3D | 0.90 / 0.71 | 0.91–0.93 / 0.73 | – | 0.95 → 0.91–0.93 |
+
+- *Where breaking pays, λ breaks.* Small rotations stay most equivariant, and breaking grows
+  with depth in the point networks. In the MedMNIST3D CNNs the middle layers break most.
+- *Where it doesn't help, λ stays near uniform* (Nodule, Adrenal, Fracture).
+- *How these compare with the literature.* MedMNIST3D accuracies are at benchmark level.
+  The 4-channel point networks are well below the literature (QM9 gap about 30–50 meV;
+  ShapeNet about 85 mIoU; rotation-invariant ModelNet40 about 86–92%), so the point-cloud λ
+  results are from underfitting models.
+
+**3. The normalisation at `L_out 2`.** `FTSoftmaxNormalisation` takes the softmax on its grid
+and fits it back by least squares at `L_out`, and the softmax of a band-limited function is
+not band-limited:
+
+| likelihood the layer uses (λ_eff), least equivariant layer | `L_out 2` | `L_out 4` |
+|---|---|---|
+| ModelNet40, mass / min | 0.855 / −2.71 | 0.989 / −0.75 |
+| ShapeNet, mass / min | 0.866 / −3.14 | 0.988 / −0.92 (seed 1: 0.991 / −0.16) |
+| QM9, mass / min | 0.96 / −1.90 | 1.00 / +0.26 |
+| MedMNIST3D (script default `L_out 4`) | – | 1.000 / ≥ +0.61 |
+
+- *At `L_out 2`* the peaked layers average their kernels with a signed weight function that
+  has lost up to 14% of its mass, and is less equivariant than the density suggests
+  (ShapeNet last layer: eq(rot 90°) 0.19 instead of 0.46).
+- *`L_out 4` fixes most of it and improves accuracy:* chiral 0.89 / 0.75 → 0.97 / 0.89,
+  ModelNet10 0.91 → 0.93, ModelNet40 0.868 → 0.884, QM9 271 / 292 → 240 / 240 meV.
+  `L_out` also enlarges the layer's function space (more irreps enter the c^{jj'}), so part of
+  the gain may come from that.
+- *Why `L_out` matters at fixed `L`.* With `L 2` the logits are a degree-2 function, but their
+  softmax exp(logits) / Z is not band-limited: the sharper λ, the more of its power sits at
+  l = 3, 4, …. Truncating that at `L_out 2` has three effects:
+  - it halves the peak (ModelNet40 last layer: λ(e) 28.7 exact, 15.4 used);
+  - it rings negative;
+  - the least-squares fit on the Thomson grid, which is not an exact quadrature, leaks the
+    unrepresentable content into the trivial coefficient (the mass loss).
+
+  Truncation commutes with group translations, so a point-like peak stays at the identity.
+  An elongated λ can have its mode moved: QM9's one-axis band peaks at 31° after truncation.
+  The alignment loss cannot see this, because it reads `identity_val` from the exact softmax
+  on the grid while the kernels use the truncated λ_eff. At `L_out 4` (ModelNet40) the used
+  λ has peak 25.1 against 28.0 exact, TV 0.07 between them (0.22 at `L_out 2`).
+- *`L_out 6`* (with `L 2`, ModelNet10) gave the same accuracy and λ as `L_out 4`.
+- *Unaffected:* `fts_in[0]` (the trivial coefficient) cancels in the softmax. It drifts
+  numerically (to −1.1 … +1.0), which is harmless.
+
+**4. Tiny deviations can suffice (amplification).**
+- *Observation.* On `synthetic_orient` the learnable network gets 100% with eq ≥ 0.98, yet as a
+  function it is far from invariant: rotation explains 91% of the variance of the head's
+  input, and rotated accuracy is at chance.
+- *Mechanism.* The head's batch norm rescales the small leak (mean gain 76, against 17–24 on
+  harder tasks).
+- *Without head batch norm* (`--no_head_bn`) λ breaks about 8× more (1 − eq(rot 90°) 0.155
+  against 0.020).
+- *With label-independent nuisance variation* (`synthetic_orient_nuisance`) λ breaks about 3×
+  more.
+- *Same on aligned ModelNet10:* with `--eq_wd 10` λ stays near uniform (eq 0.97), yet the
+  network keeps its accuracy (0.92) and is just as non-invariant (rotated 0.20).
+
+**5. Failure cases and the regulariser sweep** (ModelNet10, `-L_out 4`, 2 seeds; least
+equivariant layer; axis = largest eigenvalue of the axis second moment, 1/3 = no preferred
+axis):
+
+| variant | aligned: test / rotated | aligned: eq(rot 90°) | augmented: test (≈ rotated) | augmented: eq(rot 90°) | augmented: axis |
+|---|---|---|---|---|---|
+| none | 0.93 / 0.19 | 0.83 | 0.79 | 0.36–0.46 | 0.68–0.70 |
+| `--eq_wd 1` | 0.92–0.93 / 0.19 | 0.90 | 0.77–0.78 | 0.66 | 0.52–0.57 |
+| `--eq_wd 10` | 0.91–0.92 / 0.20–0.24 | 0.97 | 0.77–0.78 | 0.97–0.99 | 0.34 |
+| `--eq_warmup 10` | 0.92–0.93 / 0.20–0.22 | 0.82–0.85 | 0.77–0.79 | 0.84–0.89 | 0.34 |
+| `--class_fn 1` | 0.92–0.93 / 0.18–0.20 | 0.86 | 0.75–0.77 | 0.46 / 0.75 (one run diverged) | 0.34–0.36 |
+| all three | 0.92–0.93 / 0.20–0.23 | 0.92 | 0.75–0.78 | 0.66 / 0.93 | 0.34–0.40 |
+
+- *Without regularisation, SO(3)-augmented training breaks O(3) more than aligned training*,
+  around one rotation axis that differs per seed, with no training or test benefit (train
+  loss 0.593 against 0.610 fixed; accuracy equal to fixed).
+- *The warm-up removes this:* λ stays near uniform with no preferred axis, at slightly lower
+  training loss. Aligned training still breaks as before.
+- *The breaking was an artefact of early training.* With Adam, each Fourier coefficient moves
+  about lr per step whatever its gradient's scale, so λ moves while the weights are still
+  random and is not pulled back later.
+- *On QM9 the warm-up turns the failure into a gain* (MAE aligned / rotated, `-L_out 4`):
+
+  | QM9 run | MAE (meV) | train loss | eq(rot 90°) | axis |
+  |---|---|---|---|---|
+  | fixed | 213 / 213 | 0.219 | – | – |
+  | learnable | 240 / 277 | 0.23 | 0.72–0.79 | 0.47–0.52 |
+  | learnable, `--eq_wd 1` | 231 / 266 | 0.223 | 0.86 | 0.44 |
+  | learnable, `--eq_warmup 5` | **190** / 240 | 0.186 | 0.89 | 0.36 |
+
+  The early-training instability was the problem (learnable val MAE 1189 meV at epoch 4,
+  against 295 fixed). QM9's coordinate frames are not random, so some breaking helps on the
+  aligned test set.
+
+**6. Wider networks** (16 channels, 100 epochs, QM9 60, `-L_out 4`, no warm-up):
+- *The fixed baseline improves a lot:* ModelNet10 0.75 → 0.82, ModelNet40 0.66 → 0.75.
+  Learnable stays at 0.92 / 0.87–0.88, so the gap shrinks from 17 to 10 points (ModelNet10)
+  and from 22 to 13 (ModelNet40).
+- *Width does not fix the failure cases:* augmented runs still break around one axis (axis
+  eigenvalue 0.64–0.74), and chiral seed 1 diverged (λ(e) 51, λ_eff min −6.6).
+- *Pending:* the same networks with the warm-up, and the wide ShapeNet / QM9 runs (results
+  in `sweep_analysis.txt` of the analysis directory).
+
+**Open.**
+- *Chiral.* `synthetic_chiral` still picks an axis with the warm-up (eq(rot 90°) 0.41, axis
+  0.57 at `L 2 / L_out 6`). λ = 1 + c·det(g), which would break only reflections, is in the
+  band limit but is not found.
+- *Pending runs.* The `-L 4` likelihood family (`L 4 / L_out 4`, `L 4 / L_out 6`) and the
+  wide warm-up runs.
+
+### Code added for this
+
+- **Data and training scripts.**
+  - `data/synthetic_points.py` (`SyntheticPoints`: `orient`, `orient_nuisance`, `chiral`).
+  - `experiments/point_tasks.py` (synthetic tasks, ShapeNet, QM9; flags as in
+    `modelnet_points.py`, plus `--max_steps`, `--npoints`, `--n_train`/`--n_test`,
+    `--no_head_bn`).
+- **Networks.**
+  - `networks/networks_point.py::SteerablePointSegNet` (encoder–decoder with k-NN
+    up-convolutions).
+  - `activation` and `head_bn` options on both networks.
+  - `escnn2/pointconv/graph_utils.py::knn_edges`.
+- **Training options.**
+  - `--activation`, `--save_model`, `--eq_wd`, `--eq_warmup`, `--class_fn` in both point
+    training scripts.
+  - Helpers `make_optimizer`, `drop_eq_grads`, `get_class_function_loss` in
+    `experiments/util.py`.
+- **Cluster.** `experiments/slurm/train.sh NAME SCRIPT args...` (gpu_h100, `--save_stats`
+  into `/gpfs/work3/1/hpmlprjs/partial_escnn/runs`).
+- **Fixes.**
+  - `SingleBlockBasisSampler._direct_sum_fused` uses the harmonic probe when sampling on it
+    (AssertionError for O(3) point convolutions over the basis-level budget;
+    `test_pointconv.py` test 8).
+  - `_BatchedFTSoftmaxFn` returns independent tensors, not views: `load_state_dict` copies
+    into the `fts_out` buffers in place, which autograd forbids for views of a
+    multi-output Function (regression check in `test_normalisation.py`).
+
+
+---
+
+## 13. Alternative normalisations of the likelihood (prototype)
+
+Section 12 found that at `-L 2 -L_out 2` the likelihood the layers use, λ_eff =
+A·`fts_out`, is not a density for peaked likelihoods. `-L_out 4` largely fixes this, but:
+- **two independent errors are involved.** The least-squares fit on the coarse Thomson grid
+  aliases, which costs mass and gives wrong low-order coefficients. Separately, the truncation
+  at `L_out` of exp(band-limited logits), which is not band-limited, rings negative.
+- **the layer only ever uses coefficients up to `L_out`,** so a softmax at `L_in` can describe
+  a sharper λ than any layer can apply.
+
+Three alternatives, selected by the module switch
+`escnn2.kernels.irreps_mapping.LIKELIHOOD` (read when an irrep map is built; SO(3)/O(3)
+only) and the CLI flag `--likelihood` of `point_tasks.py` / `modelnet_points.py`:
+
+| mode | what | λ_eff |
+|---|---|---|
+| `grid` (default) | the original `FTSoftmaxNormalisation` | aliased, rings negative when peaked |
+| `quadrature` | softmax on the 16384 fixed Haar points of the KL quadrature, least-squares projection there (almost exact), mass rescaled to exactly 1 | exact coefficients up to `L_out`; truncation ringing remains |
+| `smoothed` | `quadrature`, then convolution with the de la Vallée Poussin kernel cos^{2 L_out}(θ/2) (rotation half, mass 1); per frequency l a factor σ_l = κ!(κ+1)! / ((κ−l)!(κ+l+1)!), κ = `L_out` | non-negative, mass 1, exactly band-limited; smoother than λ |
+| `square` | λ = f² / E[f²], f band-limited at `L` (`fts_in` are f's coefficients), projected on the same points | non-negative, mass 1, exact for `L_out` ≥ 2 `L`; no softmax |
+
+All modes:
+- start exactly uniform (`square`: f ≡ 1, the same initial `fts_in`);
+- give the alignment loss `identity_val` from the same function that is projected (for
+  `square`, log λ(e) − log max λ);
+- compute the quadrature KL from the mode's own density.
+
+The new code is `QuadratureNormalisation` and `vallee_poussin_scales` in
+`escnn2/kernels/fouriernonliniearity.py` and
+`IrrepsMapFourierBLact._quadrature_normalisation`. The non-grid modes use plain autograd,
+not the fused batched normalisation: about 30 ms per training step instead of 27.
+`save_run_stats` records the mode per layer (`likelihood`).
+
+**Tests** (`benchmarks/test_likelihood.py`, all pass):
+1. Uniform at initialisation (≤ 4e-8).
+2. λ_eff on 100k independent Haar points, for a peaked ModelNet40 likelihood (exact peak 28.8):
+
+   | mode | `L_out 2` | `L_out 4` |
+   |---|---|---|
+   | grid | mass 0.85, min −2.7, peak 15.6, TV 0.22 | 0.99, −1.1, 25.3, 0.07 |
+   | quadrature | 1, −1.2, 11.8, 0.14 | 1, −0.5, 22.5, 0.05 |
+   | smoothed | 1, +0.47, 3.8, 0.20 | 1, +0.39, 6.3, 0.16 |
+
+3. The smoothing factors equal the measured convolution of single Fourier modes with the
+   kernel (≤ 0.02, Monte Carlo).
+4. `square` reproduces f²/E[f²] for `L 1 / L_out 2` and `L 2 / L_out 4` (≤ 0.6%, no negative
+   values).
+5. Gradients reach `fts_in`; KL ≥ 0; alignment term finite.
+6. A learnable `R3PointConv` is equivariant at initialisation in every mode (≤ 4e-9) and
+   trains.
+
+The default path is unchanged: `test_normalisation.py` and `test_pointconv.py` pass.
+
+*Caveat for `smoothed`:* the projection on 16k Monte Carlo points carries a few percent of
+sampling error for very peaked λ, so extremely peaked likelihoods can dip very slightly
+below zero.
+
+**Results.** Pending: the runs are queued with the recommended setup (`-L 2 -L_out 4`,
+warm-up) on ModelNet10 aligned / SO(3)-augmented, chiral (2 seeds), ModelNet40, ShapeNet and
+QM9. The tables come out of `sweep_analysis.py` in the analysis directory, last section; it
+reports eq(h) of both the exact density and λ_eff.
