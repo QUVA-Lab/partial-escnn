@@ -163,6 +163,52 @@ def get_shift_loss(irrepsmaps):
     return loss
 
 
+def make_optimizer(model, irrepmaps, lr, eq_wd=0.0):
+    """Adam for the network; for the irrep maps' unnormalised Fourier coefficients
+    (``fts_in``) optionally decoupled weight decay ``eq_wd`` (AdamW). Decaying ``fts_in``
+    shrinks the likelihood towards uniform by ``lr * eq_wd * fts_in`` per step whatever the
+    gradient's scale, so directions the task gradient only jitters (where Adam's
+    normalisation lets the likelihood random-walk) decay, while a consistent gradient still
+    moves it. The trivial coefficient only shifts the logits, which the softmax ignores.
+    With ``eq_wd=0`` this is plain Adam."""
+    eq_params = {id(im.fts_in) for im in irrepmaps}
+    rest = [p for p in model.parameters() if p.requires_grad and id(p) not in eq_params]
+    groups = [dict(params=rest, weight_decay=0.0)]
+    if irrepmaps:
+        groups.append(dict(params=[im.fts_in for im in irrepmaps], weight_decay=eq_wd))
+    return torch.optim.AdamW(groups, lr=lr)
+
+
+def drop_eq_grads(irrepmaps):
+    """Discard the likelihoods' gradients (call between backward and optimiser step), so
+    the optimiser skips them: the warm-up keeps every likelihood at its current value."""
+    for im in irrepmaps:
+        im.fts_in.grad = None
+
+
+def get_class_function_loss(irrepmaps):
+    """Squared norm of the part of the likelihoods' logits that is not a class function
+    (not invariant under conjugation g -> h g h^-1). Per irrep, the Fourier block of a
+    class function is a multiple of the identity; the penalty is the squared deviation of
+    each block from that. Without a reason in the data to prefer an axis, it keeps the
+    likelihood a function of the rotation angle (and the reflection part) alone, instead of
+    concentrating on rotations about an arbitrarily chosen axis. Real irreps only."""
+    loss = 0.0
+    for im in irrepmaps:
+        f = im.fts_in.float()
+        off = 0
+        for irr in im.in_irreps:
+            psi = im.group.irrep(*irr)
+            assert psi.sum_of_squares_constituents == 1, "class-function loss assumes real irreps"
+            d = psi.size
+            block = f[off:off + d * d].view(d, d)
+            off += d * d
+            if d > 1:
+                eye = torch.eye(d, device=f.device, dtype=f.dtype)
+                loss = loss + (block - torch.diagonal(block).mean() * eye).square().sum()
+    return loss
+
+
 def save_run_stats(path, stats, irrepmaps, **summary):
     """Write a run's timings and memory (``stats``, plus ``summary`` such as the best
     accuracies) and every layer's learnt likelihood to ``path`` (torch.save), for
@@ -182,6 +228,7 @@ def save_run_stats(path, stats, irrepmaps, **summary):
                     fts_out=im.fts_out.detach().float().cpu(),
                     density=torch.softmax(logits, 0).cpu() * logits.numel(),
                     kl_uniform=float(im.kl_divergence(None)),
+                    likelihood=getattr(im, "likelihood_mode", "grid"),
                 )
     torch.save(dict(stats=stats, likelihoods=likelihoods), path)
     print(f"saved run stats to {path}")
