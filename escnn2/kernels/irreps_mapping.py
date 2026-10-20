@@ -10,9 +10,11 @@ from escnn.kernels.steerable_filters_basis import SteerableFiltersBasis
 from torch.nn.functional import normalize
 
 from . import fouriernonliniearity as _fnl
-from .fouriernonliniearity import FTSoftmaxNormalisation, InvFourier, normalise_batched, sampling_matrix_so3
+from .fouriernonliniearity import (FTSoftmaxNormalisation, InvFourier, QuadratureNormalisation, normalise_batched,
+                                   sampling_matrix_so3, vallee_poussin_scales)
 from escnn.group import o2_group, so2_group
 import time
+import warnings
 
 
 # Irrepmaps whose normalised Fourier coefficients must be recomputed: set by the
@@ -51,6 +53,19 @@ set_grad_flag.recompute_ft = _RECOMPUTE_FT  # type: ignore[attr-defined]
 # constant offset, converging to the continuous KL as the number of points grows.
 KL_ESTIMATOR = "auto"
 KL_QUADRATURE_POINTS = 16384
+
+# How a learnt likelihood on SO(3)/O(3) is normalised (read when an irrepmap is
+# constructed; other groups always use "grid"). See benchmarks/README.md section 13.
+#   "grid"        the original: softmax on a Thomson grid of ~2·dim points, least-squares
+#                 fit at L_out. For peaked likelihoods the fit aliases (mass < 1) and the
+#                 truncation at L_out rings negative.
+#   "quadrature"  softmax on the KL_QUADRATURE_POINTS fixed Haar points, least-squares
+#                 projection there (almost exact), mass rescaled to exactly 1.
+#   "smoothed"    "quadrature" convolved with a de la Vallee Poussin kernel of degree
+#                 L_out: non-negative, mass 1, exactly band-limited at L_out.
+#   "square"      lambda = f^2 / E[f^2] with f band-limited at L (fts_in are f's
+#                 coefficients): no softmax; exact when L_out >= 2 L.
+LIKELIHOOD = "grid"
 _KL_GRID_CACHE: Dict[Any, torch.Tensor] = {}
 
 
@@ -303,6 +318,10 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             use_identity_grid=use_identity_grid,
             N=self.N,
         )
+        self.likelihood_mode = "grid"
+        if LIKELIHOOD != "grid" and isinstance(self.group, (SO3, O3)):
+            self.activation = self._quadrature_normalisation(LIKELIHOOD)
+            self.likelihood_mode = LIKELIHOOD
 
         # Compute the initialization of Fourier coefficients under uniform
         # likelihood.
@@ -350,6 +369,26 @@ class IrrepsMapFourierBLact(torch.nn.Module):
     # Cached instances of this class.
     _cached_instances = {}
 
+    def _quadrature_normalisation(self, mode: str) -> QuadratureNormalisation:
+        """The normalisation of LIKELIHOOD ``mode`` on the KL quadrature points."""
+        from scipy.spatial.transform import Rotation
+        G = self.group
+        if mode == "square" and self.L_out < 2 * self.L:
+            warnings.warn(f"LIKELIHOOD='square' with L_out={self.L_out} < 2 L={2 * self.L}: "
+                          "the band-limited likelihood is truncated")
+        A_in = _kl_sampling_matrix(G, self.in_irreps, KL_QUADRATURE_POINTS)
+        A_out = _kl_sampling_matrix(G, self.out_irreps, KL_QUADRATURE_POINTS)
+        # a cluster around the identity (as FTSoftmaxNormalisation's identity grid) and the identity itself
+        rv = Rotation.from_quat(np.random.default_rng(1).normal(0, 0.1, (100, 4)) + [0, 0, 0, 1]).as_rotvec()
+        flips = np.zeros(len(rv), dtype=int) if isinstance(G, O3) else None
+        A_id = torch.as_tensor(sampling_matrix_so3(G, self.in_irreps, rv, flips))
+        A_e = torch.as_tensor(sampling_matrix_so3(G, self.in_irreps, np.zeros((1, 3)),
+                                                  np.zeros(1, dtype=int) if flips is not None else None))
+        scales = None
+        if mode == "smoothed":
+            scales = vallee_poussin_scales(self.out_irreps, [G.irrep(*i).size for i in self.out_irreps], self.L_out)
+        return QuadratureNormalisation(A_in, A_out, A_id, A_e, mode, scales)
+
     def __call__(self, j_basis, j_cg):
         """ """
         return self.forward(j_basis, j_cg)
@@ -390,6 +429,13 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             self.register_buffer("_kl_A", A.to(self.fts_in.device), persistent=False)
         return self._kl_A @ self.fts_in.flatten().to(self._kl_A.dtype)
 
+    def _kl_log_density(self) -> torch.Tensor:
+        """log of the likelihood, normalised over the KL quadrature points."""
+        if isinstance(self.activation, QuadratureNormalisation):
+            self._kl_logits(KL_QUADRATURE_POINTS)              # places the cached matrix
+            return self.activation.log_density(self.fts_in, self._kl_A)
+        return torch.log_softmax(self._kl_logits(KL_QUADRATURE_POINTS), 0)
+
     def _kl_divergence_quadrature(self, other: Optional["IrrepsMapFourierBLact"]) -> torch.Tensor:
         """KL(p || q) as a discrete KL over KL_QUADRATURE_POINTS fixed Haar points.
 
@@ -399,12 +445,12 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         """
         if other is not None and other.group != self.group:
             return torch.tensor(0)
-        log_p = torch.log_softmax(self._kl_logits(KL_QUADRATURE_POINTS), 0)
+        log_p = self._kl_log_density()
         if other is None:
             log_q = torch.full_like(log_p, -float(np.log(log_p.numel())))
         else:
             with torch.no_grad():
-                log_q = torch.log_softmax(other._kl_logits(KL_QUADRATURE_POINTS), 0)
+                log_q = other._kl_log_density()
         return (log_p.exp() * (log_p - log_q)).sum()
 
     def _kl_divergence_legacy(self, other: Optional["IrrepsMapFourierBLact"]) -> torch.Tensor:
@@ -614,7 +660,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         after refreshing itself. Peers whose outputs end up unused get no gradient
         (see ``_BatchedFTSoftmaxFn``), so pulling one in has no side effects.
         """
-        if not _fnl.FUSE_NORMALISATION:
+        if not _fnl.FUSE_NORMALISATION or not isinstance(self.activation, FTSoftmaxNormalisation):
             peers = [self]
             # Call the tensor-level core directly: wrapping this in a GeometricTensor
             # only to unwrap it again costs more Python time than the arithmetic.
@@ -626,6 +672,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
                 if im is not self
                 and im.fts_in.device == self.fts_in.device
                 and im.fts_in.dtype == self.fts_in.dtype
+                and isinstance(im.activation, FTSoftmaxNormalisation)
                 and im._needs_refresh()
                 and im.activation.batch_key() == key
             ]

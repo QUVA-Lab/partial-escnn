@@ -190,6 +190,108 @@ def normalise_batched(acts: List["FTSoftmaxNormalisation"], xs: List[torch.Tenso
         act.identity_val = res[2 * n + i].view(1, 1)
     return list(res[:n])
 
+def vallee_poussin_scales(out_irreps: List, sizes: List[int], kappa: int, n: int = 20001) -> np.ndarray:
+    r"""Per-coefficient factors of the convolution with the de la Vallée Poussin kernel
+    ``K(g) ∝ cos^{2 kappa}(θ(g)/2)`` on SO(3) (θ the rotation angle; zero on the reflection
+    half of O(3)), normalised to mass 1.
+
+    ``K`` is a non-negative class function, a polynomial of degree ``kappa`` in cos θ, so
+    a combination of the characters up to frequency ``kappa``. Convolving with it
+    multiplies each isotypic component of frequency ``l`` by
+    ``σ_l = E_SO(3)[K χ_l] / (2l + 1)`` (independent of the basis of the irreps, and
+    σ_l = 0 for l > kappa): a likelihood convolved with it stays non-negative, keeps
+    mass 1 and is band-limited at ``kappa``. ``sizes`` are the irreps' dimensions
+    (2l + 1); the result has one entry per Fourier coefficient (``size**2`` each).
+    """
+    theta = np.linspace(0.0, np.pi, n)
+    w = (1 - np.cos(theta)) / np.pi                  # Haar density of the angle on SO(3)
+    K = np.cos(theta / 2) ** (2 * kappa)
+    K = K / np.trapz(K * w, theta)
+    out = []
+    for size in sizes:
+        l = (size - 1) // 2
+        with np.errstate(invalid="ignore", divide="ignore"):
+            chi = np.where(theta > 0, np.sin((2 * l + 1) * theta / 2) / np.sin(np.maximum(theta, 1e-12) / 2), 2 * l + 1)
+        out.append(np.full(size * size, np.trapz(K * chi * w, theta) / (2 * l + 1)))
+    return np.concatenate(out)
+
+
+class QuadratureNormalisation(torch.nn.Module):
+    r"""Normalisation of a learnt likelihood on SO(3)/O(3) on a fine set of fixed
+    Haar-distributed points, an alternative to :class:`FTSoftmaxNormalisation`
+    (selected by ``escnn2.kernels.irreps_mapping.LIKELIHOOD``; benchmarks/README.md
+    section 13). Interface used by ``IrrepsMapFourierBLact``: ``A``, ``z``,
+    ``identity_val``, :meth:`normalise`.
+
+    ``mode``:
+
+    * ``"quadrature"`` -- ``λ = softmax(A x)`` as before, but evaluated on ``n`` fixed
+      Haar points and projected onto the output band by least squares there (an
+      almost exact orthogonal projection), then rescaled to mass exactly 1. Removes the
+      aliasing of the coarse grid; the truncation at ``L_out`` remains.
+    * ``"smoothed"`` -- as ``"quadrature"``, then convolved with the de la Vallée Poussin
+      kernel of degree ``L_out`` (:func:`vallee_poussin_scales`): the likelihood the
+      layer uses is non-negative, of mass 1 and exactly band-limited at ``L_out``,
+      at the price of being smoother than ``λ``.
+    * ``"square"`` -- ``x`` are the Fourier coefficients of a function ``f`` band-limited
+      at ``L``, and ``λ = f² / E[f²]``: non-negative and band-limited at ``2L``, so
+      represented exactly when ``L_out ≥ 2L`` (no softmax, nothing to truncate).
+      ``x = e_0`` (the initialisation) is ``f ≡ 1``, the uniform likelihood.
+
+    ``identity_val`` (for the alignment loss) compares the identity with the maximum
+    over the points and a cluster around the identity: the logit difference for the
+    softmax modes, ``log λ(e) - log max λ`` for ``"square"``. ``z`` is the log
+    partition function of the softmax (unused by the quadrature KL).
+    """
+
+    def __init__(self, A_in: torch.Tensor, A_out: torch.Tensor, A_id: torch.Tensor,
+                 A_e: torch.Tensor, mode: str, scales: Optional[np.ndarray] = None):
+        super().__init__()
+        assert mode in ("quadrature", "smoothed", "square"), mode
+        self.mode = mode
+        dtype = torch.get_default_dtype()
+        # A: the input basis at the points (logits for the softmax modes, f for "square")
+        self.register_buffer("A", A_in.to(dtype))
+        self.register_buffer("A_id", A_id.to(dtype))
+        self.register_buffer("A_e", A_e.to(dtype).view(1, -1))
+        P = torch.linalg.pinv(A_out.double()).to(dtype)        # (F_out, n): least squares on the points
+        self.register_buffer("P", P)
+        s = torch.ones(A_out.shape[1]) if scales is None else torch.as_tensor(scales)
+        self.register_buffer("scales", s.to(dtype))
+
+    def normalise(self, x_hat: torch.Tensor) -> torch.Tensor:
+        """``x_hat`` of shape (1, 1, F_in) -> normalised output coefficients (1, 1, F_out)."""
+        with torch.autocast(device_type=x_hat.device.type, enabled=False):
+            x = x_hat.reshape(-1).to(self.A.dtype)
+            v = self.A @ x
+            v_id = self.A_id @ x
+            v_e = (self.A_e @ x).reshape(())
+            if self.mode == "square":
+                lam = v.square()
+                peak = torch.maximum(lam.max(), v_id.square().max())
+                self.identity_val = (torch.log(v_e.square() + 1e-12) - torch.log(peak + 1e-12)).view(1, 1)
+                self.z = torch.log(lam.mean())
+            else:
+                m = v.max()
+                e = torch.exp(v - m)
+                s = e.mean()
+                lam = e / s
+                self.z = torch.log(s) + m
+                self.identity_val = (v_e - torch.maximum(m, v_id.max())).view(1, 1)
+            out = self.P @ lam
+            out = out / out[0]                      # mass exactly 1 (the trivial coefficient is the mean)
+            out = out * self.scales
+        return out.view(1, 1, -1)
+
+    def log_density(self, x: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
+        """log λ at the rows of ``A`` (the input basis at some points), normalised over them."""
+        v = A @ x.flatten().to(A.dtype)
+        if self.mode == "square":
+            p = v.square() + 1e-12
+            return torch.log(p / p.sum())
+        return torch.log_softmax(v, 0)
+
+
 def _build_kernel(G: Group, irrep: List[tuple]):
     kernel = []
 
