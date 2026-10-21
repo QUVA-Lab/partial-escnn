@@ -103,7 +103,7 @@ def make_data(config):
     bs = config.batch_size
     extra: Dict = {}
     tests = {}
-    rots = list(dict.fromkeys(["none", config.rot_test]))
+    rots = list(dict.fromkeys(["none"] + config.rot_test.split(",")))
     if config.task.startswith("synthetic"):
         from data.synthetic_points import SyntheticPoints
         variant = config.task[len("synthetic_"):]
@@ -293,7 +293,7 @@ def train(config):
         train_s = time.time() - start
 
         results = {rot: evaluate(model, loader, config, amp_dtype, extra) for rot, loader in test_loaders.items()}
-        test_loss, test_metric = results[config.rot_test]
+        test_loss, test_metric = results[config.rot_test.split(",")[-1]]
         best = min(best, test_metric) if lower_better else max(best, test_metric)
         ep = dict(train_s=train_s, iters=n, train_loss=run_loss / n, test_loss=test_loss, test_metric=test_metric,
                   **{f"test_metric_{rot}": m for rot, (_, m) in results.items()})
@@ -329,8 +329,9 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("-m", "--mode_wandb", default="online", help="wandb mode: online, offline, disabled")
     p.add_argument("-p", "--project", default="point_tasks")
-    p.add_argument("--task", required=True, choices=["synthetic_orient", "synthetic_orient_nuisance", "synthetic_chiral", "shapenet", "qm9"])
-    p.add_argument("-g", "--group", default="O3", choices=["SO3", "O3", "trivial"])
+    p.add_argument("--task", required=True, choices=["synthetic_orient", "synthetic_orient_nuisance", "synthetic_tilt", "synthetic_chiral", "shapenet", "qm9"])
+    p.add_argument("-g", "--group", default="O3", choices=["SO3", "O3", "SO2z", "trivial"],
+                   help="SO2z: rotations about the z axis only (fixed-equivariance reference)")
     p.add_argument("--learn_eq", action="store_true", help="learn the degree of equivariance")
     p.add_argument("--one_eq", action="store_true", help="one likelihood shared by all layers")
     p.add_argument("--no_norm", action="store_false", dest="normalization",
@@ -357,8 +358,10 @@ def main():
     p.add_argument("--n_train", type=int, default=4000, help="synthetic training clouds")
     p.add_argument("--n_test", type=int, default=1000, help="synthetic test clouds")
     p.add_argument("--rot_train", default="none", choices=["none", "z", "so3"])
-    p.add_argument("--rot_test", default=None, choices=["none", "z", "so3"],
-                   help="default: none for the synthetic tasks (their labels are not rotation invariant), so3 otherwise")
+    p.add_argument("--rot_test", default=None,
+                   help="test rotation(s): none, z, so3 or a comma-separated list (e.g. z,so3); the aligned test set is "
+                        "always evaluated too, the last listed rotation is the headline metric. Default: none for the "
+                        "synthetic tasks (their labels are not rotation invariant), so3 otherwise")
     p.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "off"])
     p.add_argument("--legacy_kl", action="store_true",
                    help="use the original KL estimator for every group (biased for SO(3)/O(3): see benchmarks/README.md section 11)")
@@ -381,6 +384,7 @@ def main():
     args = p.parse_args()
     if args.rot_test is None:
         args.rot_test = "none" if args.task.startswith("synthetic") else "so3"
+    assert all(r in ("none", "z", "so3") for r in args.rot_test.split(",")), args.rot_test
     import escnn2.kernels.irreps_mapping as irreps_mapping
     irreps_mapping.LIKELIHOOD = args.likelihood
     if args.legacy_kl:

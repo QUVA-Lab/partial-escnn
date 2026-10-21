@@ -19,6 +19,13 @@ learnable-equivariance network can be checked against it.
     features hardly vary between clouds, so batch norm can amplify an arbitrarily small
     orientation leak; here the leak has to compete with the nuisance variation.
 
+``tilt`` -- *equivariant to rotations about one axis.* As ``orient_nuisance``, but the label
+    is the rod's elevation above the xy-plane (0, 45 or 90 degrees: 3 classes) and its azimuth
+    is uniformly random. The label is invariant to every rotation about the z axis (and to
+    mirror planes containing z, and to the inversion), and changes under rotations about any
+    horizontal axis. The ideal learnt likelihood keeps the rotations about z and breaks the
+    rest.
+
 ``chiral`` -- *rotation symmetric at every scale, reflection asymmetric.* A cloud is a
     set of short helices, all left-handed or all right-handed (2 classes), each in a
     random orientation and position, the whole cloud randomly rotated. Every rotation
@@ -57,9 +64,10 @@ def _orient_sample(rng, n_points):
     return pts, label
 
 
-def _orient_nuisance_sample(rng, n_points):
-    label = int(rng.integers(3))
-    axis = np.eye(3)[label]
+def _orient_nuisance_sample(rng, n_points, axis=None, label=None):
+    if axis is None:
+        label = int(rng.integers(3))
+        axis = np.eye(3)[label]
     n_blobs = int(rng.integers(4, 13))
     n_clutter = int(rng.integers(1, 5))
     spacing = rng.uniform(0.12, 0.28)
@@ -77,6 +85,14 @@ def _orient_nuisance_sample(rng, n_points):
     allc = np.concatenate([rod, d])
     pts = np.concatenate([c + rng.normal(0, sz, (k, 3)) for c, sz, k in zip(allc, sizes, counts)])
     return pts * rng.uniform(0.7, 1.3) + rng.normal(0, 0.05, 3), label
+
+
+def _tilt_sample(rng, n_points):
+    label = int(rng.integers(3))
+    elevation = np.deg2rad([0.0, 45.0, 90.0][label])
+    azimuth = rng.uniform(0, 2 * np.pi)
+    axis = np.array([np.cos(elevation) * np.cos(azimuth), np.cos(elevation) * np.sin(azimuth), np.sin(elevation)])
+    return _orient_nuisance_sample(rng, n_points, axis=axis, label=label)
 
 
 def _helix(rng, n, handed):
@@ -112,7 +128,7 @@ class SyntheticPoints(torch.utils.data.Dataset):
     """``SyntheticPoints(variant, n_samples, n_points, seed)``; items are PyTorch
     Geometric ``Data(pos, x, y)`` with ``x`` a constant feature."""
 
-    num_classes_of = {"orient": 3, "orient_nuisance": 3, "chiral": 2}
+    num_classes_of = {"orient": 3, "orient_nuisance": 3, "tilt": 3, "chiral": 2}
 
     def __init__(self, variant: str, n_samples: int, n_points: int = 1024, seed: int = 0):
         assert variant in self.num_classes_of, variant
@@ -125,7 +141,7 @@ class SyntheticPoints(torch.utils.data.Dataset):
     def __getitem__(self, idx):
         rng = np.random.default_rng([self.seed, idx])
         sample = {"orient": _orient_sample, "orient_nuisance": _orient_nuisance_sample,
-                  "chiral": _chiral_sample}[self.variant]
+                  "tilt": _tilt_sample, "chiral": _chiral_sample}[self.variant]
         pts, label = sample(rng, self.n_points)
         pos = torch.as_tensor(pts, dtype=torch.float32)
         return Data(pos=pos, x=torch.ones(len(pos), 1), y=torch.tensor([label]))

@@ -35,6 +35,8 @@ GROUPS = {
     "SO3": gspaces.rot3dOnR3,
     "O3": gspaces.flipRot3dOnR3,
     "trivial": gspaces.trivialOnR3,
+    # rotations about the z axis only: the reference for tasks whose label is invariant to rotations about one axis
+    "SO2z": lambda: gspaces.rot2dOnR3(n=-1),
 }
 
 
@@ -64,7 +66,8 @@ class _PointEncoder(torch.nn.Module):
         G = self.gspace.fibergroup
         reprs = [self.gspace.trivial_repr] * (1 + in_scalars)
         if use_normals:
-            reprs += ([self.gspace.trivial_repr] * 3 if group == "trivial" else [G.standard_representation()])
+            # the normal transforms with the group's action on R^3 (for O(3) its standard representation)
+            reprs += ([self.gspace.trivial_repr] * 3 if group == "trivial" else [self.gspace.basespace_action])
         self.in_type = FieldType(self.gspace, reprs)
         self.use_normals = use_normals
 

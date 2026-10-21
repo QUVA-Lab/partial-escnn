@@ -80,7 +80,7 @@ def make_loaders(config):
     # Always evaluate on aligned clouds too: comparing it with the rotated test set
     # shows whether a model is invariant or exploits ModelNet's canonical alignment.
     tests = {}
-    for rot in dict.fromkeys(["none", config.rot_test]):
+    for rot in dict.fromkeys(["none"] + config.rot_test.split(",")):
         tests[rot] = DataLoader(ModelNet(root, name=name, train=False, transform=transform(rot)),
                                 batch_size=config.batch_size, shuffle=False, **kw)
     return (DataLoader(train, batch_size=config.batch_size, shuffle=True, drop_last=True, **kw),
@@ -175,7 +175,7 @@ def train(config):
         train_s = time.time() - start
 
         results = {rot: evaluate(model, loader, amp_dtype) for rot, loader in test_loaders.items()}
-        test_loss, test_acc = results[config.rot_test]
+        test_loss, test_acc = results[config.rot_test.split(",")[-1]]
         best_acc = max(best_acc, test_acc)
         stats["epochs"].append(dict(train_s=train_s, iters=n, train_loss=run_loss / n, train_acc=run_acc / n,
                                     test_loss=test_loss, test_acc=test_acc,
@@ -202,7 +202,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("-m", "--mode_wandb", default="online", help="wandb mode: online, offline, disabled")
     p.add_argument("-p", "--project", default="modelnet_points")
-    p.add_argument("-g", "--group", default="SO3", choices=["SO3", "O3", "trivial"])
+    p.add_argument("-g", "--group", default="SO3", choices=["SO3", "O3", "SO2z", "trivial"],
+                   help="SO2z: rotations about the z axis only (fixed-equivariance reference)")
     p.add_argument("--learn_eq", action="store_true", help="learn the degree of equivariance")
     p.add_argument("--one_eq", action="store_true", help="one likelihood shared by all layers")
     p.add_argument("--no_norm", action="store_false", dest="normalization",
@@ -227,7 +228,7 @@ def main():
     p.add_argument("--data_root", default="../data/modelnet")
     p.add_argument("--npoints", type=int, default=1024)
     p.add_argument("--rot_train", default="none", choices=["none", "z", "so3"])
-    p.add_argument("--rot_test", default="so3", choices=["none", "z", "so3"])
+    p.add_argument("--rot_test", default="so3", help="test rotation(s): none, z, so3 or a comma-separated list (e.g. z,so3); the aligned test set is always evaluated too, and the last listed rotation is the headline test metric")
     p.add_argument("--amp", default="bf16", choices=["bf16", "fp16", "off"])
     p.add_argument("--legacy_kl", action="store_true",
                    help="use the original KL estimator for every group (reproduces runs made before the fix; biased for SO(3)/O(3): see benchmarks/README.md section 11). Default: fine-grid quadrature for SO(3)/O(3), original estimator (exact there) for 2D and finite groups")
@@ -247,6 +248,7 @@ def main():
                    help="weight of the penalty on the likelihoods' non-class-function part (conjugation-variant); "
                         "experimental, was unstable in tests")
     args = p.parse_args()
+    assert all(r in ("none", "z", "so3") for r in args.rot_test.split(",")), args.rot_test
     import escnn2.kernels.irreps_mapping as irreps_mapping
     irreps_mapping.LIKELIHOOD = args.likelihood
     if args.legacy_kl:
