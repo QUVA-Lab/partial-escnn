@@ -962,6 +962,13 @@ if __name__ == "__main__":
         help="use the original KL estimator for every group (reproduces runs made before the fix; biased for SO(3)/O(3): see benchmarks/README.md section 11). Default: fine-grid quadrature for SO(3)/O(3), original estimator (exact there) for 2D and finite groups",
     )
     parser.add_argument(
+        "--likelihood",
+        default="grid",
+        choices=["grid", "quadrature", "smoothed", "square", "sos"],
+        help="normalisation of the learnt likelihoods (SO(2)/O(2)/SO(3)/O(3); 'smoothed' 3D only); see "
+        "escnn2.kernels.irreps_mapping.LIKELIHOOD and benchmarks/README.md section 13",
+    )
+    parser.add_argument(
         "--save_stats",
         type=str,
         default=None,
@@ -973,6 +980,8 @@ if __name__ == "__main__":
     USE_AMP = args.amp != "off"
     AMP_DTYPE = torch.bfloat16 if (DEVICE == "cpu" or args.amp == "bf16") else torch.float16
     SAVE_STATS = args.save_stats
+    import escnn2.kernels.irreps_mapping as _irreps_mapping
+    _irreps_mapping.LIKELIHOOD = args.likelihood
     if args.legacy_kl:
         import escnn2.kernels.irreps_mapping as _irreps_mapping
         _irreps_mapping.KL_ESTIMATOR = "legacy"

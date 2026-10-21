@@ -234,7 +234,7 @@ def main():
     p.add_argument("--save_stats", default=None,
                    help="write timings, peak memory and the learnt likelihoods to this file")
     p.add_argument("--save_model", default=None, help="write the final state_dict and config to this file")
-    p.add_argument("--likelihood", default="grid", choices=["grid", "quadrature", "smoothed", "square"],
+    p.add_argument("--likelihood", default="grid", choices=["grid", "quadrature", "smoothed", "square", "sos"],
                    help="normalisation of the learnt likelihoods (SO(3)/O(3)); see escnn2.kernels.irreps_mapping.LIKELIHOOD "
                         "and benchmarks/README.md section 13")
     p.add_argument("--eq_wd", type=float, default=0.0,

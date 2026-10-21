@@ -170,20 +170,34 @@ def make_optimizer(model, irrepmaps, lr, eq_wd=0.0):
     gradient's scale, so directions the task gradient only jitters (where Adam's
     normalisation lets the likelihood random-walk) decay, while a consistent gradient still
     moves it. The trivial coefficient only shifts the logits, which the softmax ignores.
-    With ``eq_wd=0`` this is plain Adam."""
-    eq_params = {id(im.fts_in) for im in irrepmaps}
+    With ``eq_wd=0`` this is plain Adam. The likelihood parameters are ``fts_in`` and, for
+    ``LIKELIHOOD="sos"``, the extra functions of the normalisation (``likelihood_params``)."""
+    lik = likelihood_params(irrepmaps)
+    eq_params = {id(p) for p in lik}
     rest = [p for p in model.parameters() if p.requires_grad and id(p) not in eq_params]
     groups = [dict(params=rest, weight_decay=0.0)]
-    if irrepmaps:
-        groups.append(dict(params=[im.fts_in for im in irrepmaps], weight_decay=eq_wd))
+    if lik:
+        groups.append(dict(params=lik, weight_decay=eq_wd))
     return torch.optim.AdamW(groups, lr=lr)
+
+
+def likelihood_params(irrepmaps):
+    """All parameters that define the learnt likelihoods: each irrep map's ``fts_in`` and, for
+    LIKELIHOOD="sos", its normalisation's extra functions (deduplicated: shared maps)."""
+    out, seen = [], set()
+    for im in irrepmaps:
+        for p in (im.fts_in, getattr(im.activation, "extra", None)):
+            if p is not None and id(p) not in seen:
+                seen.add(id(p))
+                out.append(p)
+    return out
 
 
 def drop_eq_grads(irrepmaps):
     """Discard the likelihoods' gradients (call between backward and optimiser step), so
     the optimiser skips them: the warm-up keeps every likelihood at its current value."""
-    for im in irrepmaps:
-        im.fts_in.grad = None
+    for p in likelihood_params(irrepmaps):
+        p.grad = None
 
 
 def get_class_function_loss(irrepmaps):

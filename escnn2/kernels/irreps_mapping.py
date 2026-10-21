@@ -65,7 +65,10 @@ KL_QUADRATURE_POINTS = 16384
 #                 L_out: non-negative, mass 1, exactly band-limited at L_out.
 #   "square"      lambda = f^2 / E[f^2] with f band-limited at L (fts_in are f's
 #                 coefficients): no softmax; exact when L_out >= 2 L.
+#   "sos"         sum of squares f^2 + sum_k g_k^2 (SOS_COMPONENTS functions in total).
+# "quadrature", "square" and "sos" also apply to SO(2)/O(2); "smoothed" is SO(3)/O(3) only.
 LIKELIHOOD = "grid"
+SOS_COMPONENTS = 3
 _KL_GRID_CACHE: Dict[Any, torch.Tensor] = {}
 
 
@@ -319,7 +322,8 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             N=self.N,
         )
         self.likelihood_mode = "grid"
-        if LIKELIHOOD != "grid" and isinstance(self.group, (SO3, O3)):
+        if LIKELIHOOD != "grid" and (isinstance(self.group, (SO3, O3))
+                                     or (isinstance(self.group, (SO2, O2)) and LIKELIHOOD != "smoothed")):
             self.activation = self._quadrature_normalisation(LIKELIHOOD)
             self.likelihood_mode = LIKELIHOOD
 
@@ -373,21 +377,31 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         """The normalisation of LIKELIHOOD ``mode`` on the KL quadrature points."""
         from scipy.spatial.transform import Rotation
         G = self.group
-        if mode == "square" and self.L_out < 2 * self.L:
+        if mode in ("square", "sos") and self.L_out < 2 * self.L:
             warnings.warn(f"LIKELIHOOD='square' with L_out={self.L_out} < 2 L={2 * self.L}: "
                           "the band-limited likelihood is truncated")
         A_in = _kl_sampling_matrix(G, self.in_irreps, KL_QUADRATURE_POINTS)
         A_out = _kl_sampling_matrix(G, self.out_irreps, KL_QUADRATURE_POINTS)
-        # a cluster around the identity (as FTSoftmaxNormalisation's identity grid) and the identity itself
-        rv = Rotation.from_quat(np.random.default_rng(1).normal(0, 0.1, (100, 4)) + [0, 0, 0, 1]).as_rotvec()
-        flips = np.zeros(len(rv), dtype=int) if isinstance(G, O3) else None
-        A_id = torch.as_tensor(sampling_matrix_so3(G, self.in_irreps, rv, flips))
-        A_e = torch.as_tensor(sampling_matrix_so3(G, self.in_irreps, np.zeros((1, 3)),
-                                                  np.zeros(1, dtype=int) if flips is not None else None))
+        if isinstance(G, (SO3, O3)):
+            # a cluster around the identity (as FTSoftmaxNormalisation's identity grid) and the identity itself
+            rv = Rotation.from_quat(np.random.default_rng(1).normal(0, 0.1, (100, 4)) + [0, 0, 0, 1]).as_rotvec()
+            flips = np.zeros(len(rv), dtype=int) if isinstance(G, O3) else None
+            A_id = torch.as_tensor(sampling_matrix_so3(G, self.in_irreps, rv, flips))
+            A_e = torch.as_tensor(sampling_matrix_so3(G, self.in_irreps, np.zeros((1, 3)),
+                                                      np.zeros(1, dtype=int) if flips is not None else None))
+        else:   # SO(2) / O(2)
+            angles = np.random.default_rng(1).normal(0, 0.2, 100)
+            elems = [G.element(a) if isinstance(G, SO2) else G.element((0, a)) for a in angles]
+            act = gspaces.no_base_space(G)
+            A_id = InvFourier(act, channels=1, irreps=self.in_irreps, grid=elems).A
+            A_e = InvFourier(act, channels=1, irreps=self.in_irreps, grid=[G.identity]).A
         scales = None
         if mode == "smoothed":
             scales = vallee_poussin_scales(self.out_irreps, [G.irrep(*i).size for i in self.out_irreps], self.L_out)
-        return QuadratureNormalisation(A_in, A_out, A_id, A_e, mode, scales)
+        qn = QuadratureNormalisation(A_in, A_out, A_id, A_e, mode, scales, n_extra=SOS_COMPONENTS - 1)
+        if mode == "sos":
+            qn.extra.register_hook(partial(set_grad_flag, self))      # mark dirty on update, as fts_in
+        return qn
 
     def __call__(self, j_basis, j_cg):
         """ """

@@ -9,7 +9,11 @@
    mode with the de la Vallee Poussin kernel (Monte Carlo);
 4. "square" reproduces f^2 / E[f^2] exactly for L_out >= 2 L;
 5. gradients reach fts_in; KL and alignment terms are finite;
-6. a learnable R3PointConv is equivariant at initialisation in every mode and trains.
+6. a learnable R3PointConv is equivariant at initialisation in every mode and trains;
+7. "square" on SO(2) / O(2): uniform at initialisation, exactly f^2 / E[f^2], non-negative;
+8. "sos" on O(3): uniform at initialisation, non-negative, gradients reach the extra functions;
+9. in every mode the layer actually uses the likelihood (no basis element switched off at
+   construction; a non-uniform likelihood changes the filter).
 """
 import sys
 
@@ -180,6 +184,67 @@ def main():
         ims = [mm for mm in conv.modules() if isinstance(mm, im_mod.IrrepsMapFourierBLact)]
         got = all(mm.fts_in.grad is not None for mm in ims)
         check(f"6 point conv [{mode}]", e < 1e-3 and got, f"equivariance error at init {e:.1e}, fts_in grads {got}")
+
+    # 7. "square" on SO(2) / O(2): uniform at init, exact f^2 / E[f^2], non-negative
+    from escnn.group import so2_group, o2_group
+    from escnn import gspaces as egs
+    from escnn2.kernels.fouriernonliniearity import InvFourier
+    for G2 in (so2_group(), o2_group()):
+        im_mod.LIKELIHOOD = "square"; _ID[0] += 1
+        m = im_mod.IrrepsMapFourierBLact(_ID[0], G2, L=2, L_out=4); im_mod.LIKELIHOOD = "grid"
+        out0 = refresh(m).detach().double()
+        f = torch.from_numpy(np.random.default_rng(4).normal(0, 0.7, m.fts_in.numel())).float(); f[0] = 1
+        with torch.no_grad():
+            m.fts_in.copy_(f)
+        out = refresh(m).detach().double()
+        so2 = type(G2).__name__ == "SO2"
+        els = [G2.element(t) if so2 else G2.element((k, t)) for t in np.linspace(0, 2 * np.pi, 300, endpoint=False)
+               for k in ([0] if so2 else [0, 1])]
+        act = egs.no_base_space(G2)
+        fv = (InvFourier(act, channels=1, irreps=m.in_irreps, grid=els).A.double() @ f.double()).numpy()
+        eff = (InvFourier(act, channels=1, irreps=m.out_irreps, grid=els).A.double() @ out).numpy()
+        target = fv ** 2 / np.mean(fv ** 2)
+        err = np.abs(eff - target).max() / target.max()
+        check(f"7 square on {type(G2).__name__}", float(out0[1:].abs().max()) < 1e-5 and err < 1e-4 and eff.min() > -1e-4,
+              f"init max|fts_out - e0| {float(out0[1:].abs().max()):.1e}, rel. error {err:.1e}, min {eff.min():+.1e}")
+
+    # 8. "sos" on O(3): near-uniform at init, non-negative, gradients reach the extra functions
+    m = make("sos", 2, 4)
+    out0 = refresh(m).detach().double()
+    with torch.no_grad():
+        m.fts_in.add_(0.3 * torch.randn_like(m.fts_in)); m.activation.extra.add_(0.3 * torch.randn_like(m.activation.extra))
+    out = refresh(m)
+    eff = (basis(4) @ out.detach().double()).numpy()
+    (out[1:] ** 2).sum().add(m.kl_divergence(None)).backward()
+    ge = m.activation.extra.grad
+    check("8 sos", float(out0[1:].abs().max()) < 1e-3 and eff.min() > -1e-3 and ge is not None and float(ge.abs().max()) > 0
+          and im_mod._RECOMPUTE_FT[m],
+          f"init max|fts_out - e0| {float(out0[1:].abs().max()):.1e}, min {eff.min():+.1e}, |grad extra| {float(ge.abs().max()):.2e}")
+
+    # 9. the layer actually uses the likelihood: after construction no basis element is switched
+    #    off (zero norm), and a non-uniform likelihood changes the filter. (A likelihood that is
+    #    almost but not exactly uniform when the layer is built makes normalize() switch off every
+    #    element with a tiny norm: the layer then stays equivariant whatever λ does.)
+    from escnn2.basissampler_singleblock import SingleBlockBasisSampler
+    for i, mode in enumerate(["grid", "quadrature", "smoothed", "square", "sos"]):
+        im_mod.LIKELIHOOD = mode
+        conv = R3PointConv(t_in, t_out, learnable_eq=True, layer_id=869000 + 10 * i, L=2, L_out=4,
+                           rings=[0.0, 0.5, 1.0], sigma=0.3, frequencies_cutoff=lambda r: 2 * r)
+        im_mod.LIKELIHOOD = "grid"
+        samplers = [mm for mm in conv.modules() if isinstance(mm, SingleBlockBasisSampler)]
+        zeros = sum(int((sm.norms.flatten() == 0).sum()) for sm in samplers)
+        im9 = samplers[0]._irrepmaps[0]
+        with torch.no_grad():
+            D0 = conv.basissampler.expand_on_probe(conv.weights).clone()
+            torch.manual_seed(0)
+            im9.fts_in.add_(0.6 * torch.randn_like(im9.fts_in))
+            if mode == "sos":
+                im9.activation.extra.add_(0.6 * torch.randn_like(im9.activation.extra))
+            im_mod._RECOMPUTE_FT[im9] = True
+            D1 = conv.basissampler.expand_on_probe(conv.weights)
+        change = float((D1 - D0).norm() / D0.norm())
+        check(f"9 layer uses the likelihood [{mode}]", zeros == 0 and change > 0.1,
+              f"zero norms {zeros}, filter change with non-uniform λ {change:.3f}")
 
     print("\nALL PASSED" if not FAILS else f"\nFAILED: {FAILS}")
     sys.exit(1 if FAILS else 0)

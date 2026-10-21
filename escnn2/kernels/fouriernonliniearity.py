@@ -237,6 +237,15 @@ class QuadratureNormalisation(torch.nn.Module):
       at ``L``, and ``λ = f² / E[f²]``: non-negative and band-limited at ``2L``, so
       represented exactly when ``L_out ≥ 2L`` (no softmax, nothing to truncate).
       ``x = e_0`` (the initialisation) is ``f ≡ 1``, the uniform likelihood.
+    * ``"sos"`` -- a sum of squares, ``λ ∝ f² + Σ_k g_k²``, with ``f`` from ``x`` and the
+      ``g_k`` from the extra parameter ``extra`` (``n_extra`` rows). Each ``g_k`` starts as the
+      constant ``sos_init``: λ is then *exactly* uniform, and the gradient with respect to the
+      non-constant coefficients of ``g_k`` (2 g_k Y) is not zero. (A small random start would
+      leave λ almost but not exactly uniform when the layer is built, and
+      ``SingleBlockBasisSampler.normalize`` then switches off every basis element whose norm
+      is tiny instead of zero: the layer would stay equivariant for good.) On SO(3) a single
+      square cannot represent every non-negative band-limited density; a sum of squares can
+      represent more (on SO(2) one square already suffices, Fejér–Riesz).
 
     ``identity_val`` (for the alignment loss) compares the identity with the maximum
     over the points and a cluster around the identity: the logit difference for the
@@ -245,9 +254,10 @@ class QuadratureNormalisation(torch.nn.Module):
     """
 
     def __init__(self, A_in: torch.Tensor, A_out: torch.Tensor, A_id: torch.Tensor,
-                 A_e: torch.Tensor, mode: str, scales: Optional[np.ndarray] = None):
+                 A_e: torch.Tensor, mode: str, scales: Optional[np.ndarray] = None, n_extra: int = 0,
+                 sos_init: float = 0.3):
         super().__init__()
-        assert mode in ("quadrature", "smoothed", "square"), mode
+        assert mode in ("quadrature", "smoothed", "square", "sos"), mode
         self.mode = mode
         dtype = torch.get_default_dtype()
         # A: the input basis at the points (logits for the softmax modes, f for "square")
@@ -258,6 +268,17 @@ class QuadratureNormalisation(torch.nn.Module):
         self.register_buffer("P", P)
         s = torch.ones(A_out.shape[1]) if scales is None else torch.as_tensor(scales)
         self.register_buffer("scales", s.to(dtype))
+        if mode == "sos":
+            extra = torch.zeros(n_extra, A_in.shape[1], dtype=dtype)
+            extra[:, 0] = sos_init          # constant functions: λ exactly uniform at initialisation
+            self.extra = torch.nn.Parameter(extra)
+
+    def _squares(self, v: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
+        """f² (+ Σ g_k² for "sos") at the rows of A, with v = A @ x."""
+        lam = v.square()
+        if self.mode == "sos":
+            lam = lam + (A @ self.extra.T.to(A.dtype)).square().sum(-1)
+        return lam
 
     def normalise(self, x_hat: torch.Tensor) -> torch.Tensor:
         """``x_hat`` of shape (1, 1, F_in) -> normalised output coefficients (1, 1, F_out)."""
@@ -266,10 +287,11 @@ class QuadratureNormalisation(torch.nn.Module):
             v = self.A @ x
             v_id = self.A_id @ x
             v_e = (self.A_e @ x).reshape(())
-            if self.mode == "square":
-                lam = v.square()
-                peak = torch.maximum(lam.max(), v_id.square().max())
-                self.identity_val = (torch.log(v_e.square() + 1e-12) - torch.log(peak + 1e-12)).view(1, 1)
+            if self.mode in ("square", "sos"):
+                lam = self._squares(v, self.A)
+                lam_e = self._squares(v_e.view(1), self.A_e).reshape(())
+                peak = torch.maximum(lam.max(), self._squares(v_id, self.A_id).max())
+                self.identity_val = (torch.log(lam_e + 1e-12) - torch.log(peak + 1e-12)).view(1, 1)
                 self.z = torch.log(lam.mean())
             else:
                 m = v.max()
@@ -286,8 +308,8 @@ class QuadratureNormalisation(torch.nn.Module):
     def log_density(self, x: torch.Tensor, A: torch.Tensor) -> torch.Tensor:
         """log λ at the rows of ``A`` (the input basis at some points), normalised over them."""
         v = A @ x.flatten().to(A.dtype)
-        if self.mode == "square":
-            p = v.square() + 1e-12
+        if self.mode in ("square", "sos"):
+            p = self._squares(v, A) + 1e-12
             return torch.log(p / p.sum())
         return torch.log_softmax(v, 0)
 
