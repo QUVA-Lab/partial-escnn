@@ -128,6 +128,8 @@ def make_data_loaders(config):
         num_workers=config.nr_workers,
         worker_init_fn=seed_worker,
         generator=g,
+        # a final batch of one sample breaks batch norm in training (OrganAMNIST: 34561 = 32k + 1)
+        drop_last=True,
     )
 
     test_loader = torch.utils.data.DataLoader(

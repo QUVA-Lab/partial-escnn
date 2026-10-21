@@ -471,7 +471,7 @@ class SteerableCNN(nn.EquivariantModule):
         L_in=2,
         L_out=4,
         invariant=True,
-        implicit=True,
+        implicit=False,
         implicit_layers=1,
     ):
         try:
