@@ -877,6 +877,18 @@ unless noted; test accuracy at the last epoch on aligned and on SO(3)-rotated te
   estimator; with the fix the aligned-training likelihoods no longer collapse.
 * Absolute accuracies are modest (small network, 50 epochs); the runs check that the
   pipeline works and compare variants, not state of the art.
+* **Pitfall: the radius graph depends on the device.** `radius_edges` keeps at most
+  `max_num_neighbors` (32) neighbours per centre.
+  - *GPU:* `torch_cluster` keeps the first 32 in point-index order. That is deterministic and
+    unaffected by rotations, although it is not the 32 nearest.
+  - *CPU:* it searches a spatial tree, so which 32 survive depends on the coordinates. Rotating
+    the cloud then changes the graph: about 10% output change under a rotation for networks
+    that are invariant to 5e-6 when nothing is cut off. A model trained on the GPU also sees
+    different neighbourhoods on the CPU: reloaded orient / chiral models scored chance there
+    (0.34–0.52 against 0.89–1.00).
+  - *Consequence:* train and evaluate on the GPU (`functional.py` refuses to run without
+    one). A device-independent choice, the k nearest within the radius, would fix this but
+    changes the trained models.
 
 
 ---
@@ -993,8 +1005,9 @@ run_analysis.sh` regenerates everything from `/gpfs/work3/1/hpmlprjs/partial_esc
 | setting | recommendation | why (details below) |
 |---|---|---|
 | non-linearity of point networks | gated (`--activation gated`, the default) | `FourierELU` on a 40-point grid leaks enough non-equivariance that a "fixed" O(3) network learns orientation labels |
-| `-L` / `-L_out` | `-L 2 -L_out 4` (pass `-L_out 4` to `point_tasks.py` / `modelnet_points.py`, whose default is 2; `medical_mnist2d.py` already uses 4) | at `L_out 2` the likelihood the layers use is not a density for peaked layers; `L_out 6` gave nothing more on ModelNet10 |
-| `--eq_warmup` | about 10–20% of the epochs | removes symmetry breaking that the task does not need (SO(3)-augmented data, QM9) without costing accuracy where breaking helps |
+| `-L` / `-L_out` | `-L 2 -L_out 4`, i.e. `L_out` ≥ 2 `L` (pass `-L_out 4` to `point_tasks.py` / `modelnet_points.py`, whose default is 2; `medical_mnist2d.py` already uses 4) | at `L_out 2` the likelihood the layers use is not a density for peaked layers; `L_out 6` gave nothing more on ModelNet10; `L 4 / L_out 4` runs away (λ(e) 57, used likelihood down to −6.6) |
+| `--eq_warmup` | about 10–20% of the epochs | removes the unneeded breaking on SO(3)-augmented ModelNet10 (4 and 16 channels), stabilises chiral and improves QM9, without costing accuracy where breaking helps; **not sufficient** for wide (16-channel) SO(3)-augmented ModelNet40 |
+| likelihood normalisation | `square` (`--likelihood square`) where interpretability matters; `grid` stays the default | `square` keeps λ equal to what the layer uses and matched or beat `grid` on 5 of 6 tasks (not chiral, open); `quadrature` and `smoothed` let the exact density run away (section 13) |
 | `--eq_wd` | 0 (off) | shrinks every likelihood towards uniform but does not separate useful from useless breaking |
 | `--class_fn` | 0 (off) | removes the arbitrary axis, but one run diverged (λ(e) = 78) |
 | KL estimator | the default (`auto`, quadrature for SO(3)/O(3)) | section 11 |
@@ -1140,15 +1153,53 @@ axis):
   and from 22 to 13 (ModelNet40).
 - *Width does not fix the failure cases:* augmented runs still break around one axis (axis
   eigenvalue 0.64–0.74), and chiral seed 1 diverged (λ(e) 51, λ_eff min −6.6).
-- *Pending:* the same networks with the warm-up, and the wide ShapeNet / QM9 runs (results
-  in `sweep_analysis.txt` of the analysis directory).
+- *Where the wide networks do better:*
+  - QM9: learnable beats fixed even without the warm-up (146–148 against 161 meV), with λ
+    near uniform (min eq(rot 90°) 0.83, no preferred axis).
+  - ShapeNet: learnable 0.76 against fixed 0.59 instance mIoU (aligned; 0.29–0.30 rotated).
+- *With the warm-up (20% of the epochs):*
+  - ModelNet40 aligned: unchanged (0.88; still strongly broken, λ(e) 45–53).
+  - **SO(3)-augmented ModelNet40: the warm-up did not help (both seeds).** Accuracy 0.70 /
+    0.74 against 0.74–0.75 without; λ broke as much or more (min eq(rot 90°) 0.06 / 0.23
+    against 0.27–0.35, axis eigenvalue 0.58–0.76, used likelihood down to −4.7). So the
+    warm-up is not a general fix for the augmented-data failure.
+  - ShapeNet (seed 0): unchanged by the warm-up (0.756, eq(rot 90°) 0.63).
+  - **SO(3)-augmented ModelNet10: the warm-up does help at 16 channels.** Rotated test accuracy
+    0.82–0.83 (without: 0.79–0.80; fixed: 0.82), with λ near uniform (eq(rot 90°) 0.81, λ(e)
+    2–3, no preferred axis). Without it, λ broke around one axis (eq 0.35–0.40, used likelihood
+    negative).
+  - QM9: MAE 142–143 meV (without: 146–148; fixed: 161), and much more invariant (rotated
+    187–189 against 214–221 meV); λ closer to uniform (eq 0.91–0.92 against 0.83).
+  - Chiral: stable (0.93 / 0.87, no preferred axis), whereas seed 1 without warm-up diverged
+    (λ(e) 51).
+  - Aligned ModelNet10: unchanged (0.91–0.92).
+
+**Bandlimit of the likelihood** (with warm-up, ModelNet10 aligned / augmented and chiral):
+- *`L 2 / L_out 6` equals `L 2 / L_out 4`:* same accuracy and λ.
+- *`L 4 / L_out 4` (seed 0) lets the exact likelihood run away:* λ(e) 57 on ModelNet10, with
+  the used likelihood down to −6.6 at the same accuracy (0.92). Its exact density looks fairly
+  equivariant (min eq(rot 90°) 0.83) while the likelihood the layer uses is not (0.45).
+  Chiral reaches 0.956, but its used likelihood is negative too (−1.4).
+- *Rule of thumb:* keep `L_out` ≥ 2 `L`.
+- *`L 4 / L_out 6` (seed 0) still runs away on aligned ModelNet10* (λ(e) 33, used likelihood down
+  to −1.75; accuracy 0.909), consistent with the rule (`L 4` would need `L_out 8`).
+  Augmented ModelNet10 stays near uniform at both `L 4` settings (0.79–0.80, eq 0.82); chiral
+  0.85.
+- *Second seeds agree:*
+  - `L 4 / L_out 4` aligned ModelNet10: λ(e) 39, used likelihood down to −4.3, eq of the
+    used likelihood 0.61 against 0.86 for the exact density.
+  - Chiral seed 1 diverged: 0.61 accuracy, λ(e) 83, used likelihood down to −9.5.
+  - `L 4 / L_out 6`: aligned 0.92 with λ(e) 23 and minimum −0.86; augmented 0.81; chiral 0.83.
+  - Neither `L 4` setting beats `L 2 / L_out 4`.
 
 **Open.**
 - *Chiral.* `synthetic_chiral` still picks an axis with the warm-up (eq(rot 90°) 0.41, axis
-  0.57 at `L 2 / L_out 6`). λ = 1 + c·det(g), which would break only reflections, is in the
-  band limit but is not found.
-- *Pending runs.* The `-L 4` likelihood family (`L 4 / L_out 4`, `L 4 / L_out 6`) and the
-  wide warm-up runs.
+  0.57 at `L 2 / L_out 6`; seed 1 does not). λ = 1 + c·det(g), which would break only
+  reflections, is in the band limit but is not found.
+- *Augmented data.* The breaking on SO(3)-augmented data is fixed by the warm-up on ModelNet10
+  (4 and 16 channels), but not on wide ModelNet40 (both seeds). Section 13 suggests a reason:
+  the softmax parameterisation has directions that sharpen λ beyond `L_out` without changing
+  the layer. `--likelihood square` on wide augmented ModelNet40 has not been tested.
 
 ### Code added for this
 
@@ -1237,7 +1288,257 @@ The default path is unchanged: `test_normalisation.py` and `test_pointconv.py` p
 sampling error for very peaked λ, so extremely peaked likelihoods can dip very slightly
 below zero.
 
-**Results.** Pending: the runs are queued with the recommended setup (`-L 2 -L_out 4`,
-warm-up) on ModelNet10 aligned / SO(3)-augmented, chiral (2 seeds), ModelNet40, ShapeNet and
-QM9. The tables come out of `sweep_analysis.py` in the analysis directory, last section; it
-reports eq(h) of both the exact density and λ_eff.
+**Results** (`-L 2 -L_out 4`, warm-up 10 epochs (QM9: 5), two seeds where two values are
+given; min over layers of eq(rot 90°) for the exact density and for the used likelihood
+λ_eff; λ(e) of the exact density; minimum of λ_eff):
+
+| task | mode | test (aligned / rotated) | eq(rot 90°) exact / used | λ(e) | min λ_eff |
+|---|---|---|---|---|---|
+| ModelNet10 | grid | 0.923, 0.928 / 0.20, 0.22 | 0.82–0.85 / same | 5–7 | +0.4 |
+| ModelNet10 | quadrature | 0.916, 0.924 / 0.18, 0.21 | 0.47 / 0.30–0.33 | 110–119 | −3.1 |
+| ModelNet10 | smoothed | 0.917, 0.921 / 0.20 | 0.46 / 0.77 | 118–123 | +0.50 |
+| ModelNet10 | square | **0.933, 0.933** / 0.19, 0.20 | 0.70–0.72 / same | 9–10 | +0.05 |
+| ModelNet10, SO(3)-augmented | grid | 0.790, 0.774 / 0.78 | 0.84–0.89 / same | 2 | +0.6 |
+| ModelNet10, SO(3)-augmented | quadrature | 0.774, 0.773 / 0.78 | 0.70–0.71 / same | 12–14 | −0.05 |
+| ModelNet10, SO(3)-augmented | smoothed | 0.761, 0.759 / 0.76 | 0.62–0.63 / 0.84–0.85 | 31–32 | +0.6 |
+| ModelNet10, SO(3)-augmented | square | **0.797, 0.778** / 0.77 | 0.72–0.75 / same | 4–4.5 | +0.1 |
+| chiral | quadrature | 0.661, 0.631 | 0.47–0.49 / 0.30–0.32 | 119 | −3.6 |
+| chiral | smoothed | 0.819, 0.887 | 0.44, 0.63 / 0.74, 0.88 | 154, 37 | +0.5 |
+| chiral | square | 0.676, 0.564 | 0.67–0.68 / same | 12–13 | 0.00 |
+| ModelNet40 | grid | 0.868 / 0.14 | 0.54 / same | 22 | −0.4 |
+| ModelNet40 | quadrature | 0.875 / 0.12 | 0.25 / −0.29 | 337 | −9.4 |
+| ModelNet40 | smoothed | 0.876 / 0.14 | 0.24 / 0.66 | 361 | +0.25 |
+| ModelNet40 | square | **0.880** / 0.12 | 0.47 / same | 21 | −0.00 |
+| ShapeNet (mIoU) | grid | 0.725 / 0.30 | 0.63 / same | 17 | +0.05 |
+| ShapeNet (mIoU) | quadrature | 0.750 / 0.31 | 0.10 / −2.66 | 13 375 | −30 |
+| ShapeNet (mIoU) | smoothed | 0.743 / 0.30 | 0.10 / 0.30 | 13 445 | −0.54 |
+| ShapeNet (mIoU) | square | 0.739 / 0.30 | 0.44 / same | 25 | −0.00 |
+| QM9 (MAE meV) | grid | 190 / 240 | 0.89 / same | 3.8 | +0.59 |
+| QM9 (MAE meV) | quadrature | 277 / 336 | 0.83 / 0.48 | 1995 | −3.8 |
+| QM9 (MAE meV) | smoothed | 245 / 288 | 0.75 / 0.88 | 2269 | +0.06 |
+| QM9 (MAE meV) | square | **189** / 248 | 0.75 / same | 5.5 | −0.00 |
+
+- **`quadrature` makes things worse.** With an exact projection, the exact density runs away
+  (λ(e) 100–340; QM9 about 2000; ShapeNet over 13 000) and λ_eff turns strongly negative
+  (ShapeNet −30). It costs accuracy on chiral (0.63–0.66) and QM9 (277 meV).
+  - *Why:* the layer only sees `L_out`-band coefficients, so the logits can sharpen λ beyond
+    the band limit without changing the layer, and the KL penalty on the exact density does
+    not hold this back.
+  - *Why `grid` didn't do this:* the coarse grid of `grid` cannot resolve such sharpening, so
+    its aliasing acted as an accidental regulariser.
+- **`smoothed` makes λ_eff a density (positive, mass 1), but the exact density runs away just
+  the same.** It is then uninterpretable: anything sharper than the kernel looks the same to
+  the layer. It also costs accuracy on QM9 (245 meV) and augmented ModelNet10.
+- **`square` is the only mode in which the learnt likelihood is exactly what the layer uses,**
+  so nothing can run away. It matches or beats `grid` on ModelNet10 (0.933, both seeds),
+  augmented ModelNet10, ModelNet40, ShapeNet and QM9 (189 meV), with:
+  - a moderate λ (λ(e) 4–25);
+  - no negative values;
+  - no preferred axis (0.34–0.43), also on augmented data.
+
+  It breaks equivariance somewhat more than `grid` with warm-up (ModelNet10 eq(rot 90°)
+  0.70–0.72 against 0.82–0.85; augmented 0.72–0.75 against 0.84–0.89).
+- **Exception: chiral.** With `square`, chiral overfits in both seeds (train loss 0.004–0.006,
+  test 0.56–0.68), and `quadrature` does too (0.63–0.66), while `grid` with the same warm-up
+  reaches 0.89 / 0.87 (eq(rot 90°) 0.86–0.90).
+  - *Functional check (GPU):* the share of the logits' variance that depends on the cloud's
+    orientation is 0.61 / 0.77 for `square` and 0.69 for `quadrature`, against 0.14 / 0.24 for
+    `grid` and 0.15 / 0.35 for `smoothed`.
+  - *Why it matters:* chiral's label is rotation invariant and every cloud is randomly
+    oriented, so with only 4000 training clouds a network that relies on orientation-specific
+    features memorises instead of learning handedness.
+  - *Why `square` gets there:* it, and `quadrature`, deliver a sharper λ to the layers (λ(e)
+    12–13 and about 119, against 3–6 for `grid`). The coarse grid of `grid` cannot resolve
+    sharpening and its truncated fit damps the peak: an accidental brake on concentration,
+    which `smoothed` provides by design.
+  - *Conclusion:* `square` is not wrong. It removes an implicit regulariser that this task
+    happened to need. On small data with a rotation-invariant label it needs explicit
+    regularisation (a higher KL weight, a longer warm-up, or a prior that penalises rotation
+    breaking more than reflection breaking).
+
+### Sum of squares and 2D groups
+
+Two extensions of `square`:
+- **`sos` (SO(3)/O(3), also SO(2)/O(2)): λ ∝ f² + Σ_k g_k²**, with `SOS_COMPONENTS = 3`
+  functions in total.
+  - *Why:* on SO(3) a single square cannot represent every non-negative band-limited density.
+    The reflection-only breaking λ = 1 + c·det(g) that chiral needs is reachable only through
+    f = a + b·det. A sum of squares covers more.
+  - *Parameters:* the extra functions are the parameter `QuadratureNormalisation.extra`, which
+    marks the irrep map dirty like `fts_in`. They start at 1e-3 scale, since exactly zero would
+    have zero gradient; λ is uniform to about 3e-5 at initialisation.
+- **2D groups.** `quadrature`, `square` and `sos` now also apply to SO(2)/O(2)
+  (`smoothed` stays 3D only).
+  - *The problem in 2D:* the regular grid of 2·`L_out`+1 points keeps the mass exact, but the
+    softmax still aliases and rings negative for peaked likelihoods (about −0.5 … −1 at a peak
+    of 5–8× uniform, TV 0.12–0.28 to the exact density, in a direct SO(2) computation).
+  - *Why `square` suits 2D:* on SO(2), by the Fejér–Riesz theorem, every non-negative
+    trigonometric polynomial of degree 2L is |f|² for some f of degree L, so `square` covers
+    exactly the non-negative densities the layer can use.
+  - *CLI:* `--likelihood` in `medical_mnist2d.py` (2D and 3D MedMNIST); `sos` in all three
+    training scripts.
+
+*Two bugs in the first `sos` runs (both fixed; invalid runs kept in `runs/superseded/`):*
+1. *Warm-up and decay left the extra functions free.* `--eq_warmup` and `--eq_wd` acted only on
+   `fts_in`, so the g_k trained during the warm-up while f stayed fixed.
+   `util.likelihood_params` now collects all likelihood parameters for `drop_eq_grads` and
+   `make_optimizer`.
+2. *Basis elements switched off at construction (the decisive one).*
+   - *Cause:* the g_k started at small random values (1e-3), so λ was almost but not exactly
+     uniform when the layer was built. `SingleBlockBasisSampler.normalize()` measures each
+     basis element's norm with the λ of that moment. Norms that are exactly zero (elements that
+     depend only on non-trivial coefficients, at a uniform λ) are left at scale 1, but tiny
+     non-zero norms (below 0.1) mark the element degenerate and set its scale to 0 for good.
+   - *Effect:* 237 of 243 elements of a test layer were switched off; the layer's filter no
+     longer depended on λ, so the network stayed exactly equivariant. Accuracy matched fixed
+     equivariance or was lower (ModelNet10 0.74–0.78, ModelNet40 0.49–0.56, chiral at chance),
+     and aligned and rotated accuracy were identical.
+   - *Fix:* the g_k now start as constants (`sos_init` = 0.3). λ ∝ 1 + Σ c² is then exactly
+     uniform, and the gradient with respect to g_k's non-constant coefficients (2 g_k Y) is not
+     zero.
+   - *Lesson for any new likelihood parameterisation:* it must start **exactly** uniform. Test 9
+     of `test_likelihood.py` now checks, for every mode, that no basis element is switched off
+     and that a non-uniform λ changes the filter.
+
+Tests 7 (`square` on SO(2)/O(2): exact to 3e-7, non-negative, uniform at initialisation) and 8
+(`sos`: near-uniform at initialisation, non-negative, gradients reach the extra functions) of
+`test_likelihood.py` pass.
+
+*2D runs and implicit kernels:*
+- *What happened:* the first 2D MedMNIST runs used implicit kernels (an MLP over coordinates)
+  by accident, because `SteerableCNN.from_group` defaulted to `implicit=True`. With them the
+  fixed O(2) network's output did not depend on its input, so it never trained (OrganAMNIST
+  test accuracy 0.10, PathMNIST 0.18). The learnable networks trained (OrganAMNIST 0.78–0.80)
+  but are not comparable to the paper's setup.
+- *Fix:* the default is now `implicit=False` (the analytic basis, as the constructor already
+  had). `double_mnist.py` passes the flag explicitly.
+- *Records:* the runs are in `runs/superseded/implicit_2d/`, and the 2D comparison was repeated.
+
+**Results: `sos`** (3D, `-L 2 -L_out 4`, warm-up; with the corrected initialisation):
+
+| task | grid | square | sos |
+|---|---|---|---|
+| ModelNet10 | 0.923, 0.928 | 0.933, 0.933 | 0.923, 0.914 |
+| ModelNet10, SO(3)-augmented (rotated test) | 0.78, 0.79 | 0.77, 0.77 | 0.73, 0.79 |
+| chiral | 0.891, 0.874 | 0.676, 0.564 | 0.930, 0.580 |
+| ModelNet40 | 0.868 | 0.880 | 0.872 |
+| ShapeNet (mIoU) | 0.725 | 0.739 | 0.735 |
+| QM9 (MAE meV) | 190 / 240 | 189 / 248 | 307 / 347 |
+
+- *No consistent gain over `square`:* `sos` matches it on ModelNet10, ModelNet40 and ShapeNet,
+  and varies more between seeds.
+- *Clearly worse on QM9:* MAE 307 meV aligned (347 rotated) against 189–190 for `grid` /
+  `square`, worse even than fixed O(3) (213). Its training loss is higher too (0.266 against
+  0.18), so the extra freedom hurts optimisation.
+- *Chiral:* seed 0 is the best result of all modes (0.930), but seed 1 overfits like `square`
+  (train loss 0.008, test 0.58). So the extra squares do not reliably make the reflection-only
+  breaking reachable.
+- *Unneeded breaking returns:* on SO(3)-augmented data λ breaks more than with `grid` or
+  `square` (min eq(rot 90°) 0.32 / 0.65 against 0.72–0.89).
+- *Preferred axis returns:* some runs pick an axis again (largest axis eigenvalue 0.54–0.66;
+  `square` 0.34–0.43).
+- *Recommendation:* `square` stays the recommended interpretable parameterisation.
+
+**Results: 2D MedMNIST, O(2)** (analytic basis, `-L 2 -L_out 4`, no warm-up since
+`medical_mnist2d.py` has no such option; 25 epochs; test accuracy at the best validation
+accuracy; two seeds):
+
+| dataset | fixed O(2) | learnable, grid | learnable, square |
+|---|---|---|---|
+| OrganAMNIST (left / right organs) | 0.659 | 0.815, 0.820 | 0.809, 0.814 |
+| PathMNIST (rotation-invariant tissue) | **0.826** | 0.816, 0.797 | 0.814, 0.798 |
+
+- *OrganAMNIST: learnable is 15–16 points better than fixed.* The early layers stay
+  near-equivariant (eq ≥ 0.98); the deeper ones relax (eq(rot 90°) about 0.74–0.77, λ(e) up to
+  2.7). Reflections break a little more (reflection mass 0.42–0.43), as left / right organs
+  require.
+- *PathMNIST: fixed is best, yet λ breaks reflections strongly.* Mirror eq goes down to
+  0.33–0.57 and the reflection mass to 0.16–0.30, at slightly lower accuracy. This is the same
+  unneeded breaking as on SO(3)-augmented ModelNet; a warm-up, which helped there, is not
+  available in this script.
+- *`grid` and `square` agree in 2D (accuracy and λ):* λ stays mild (λ(e) ≤ 3.5), so even
+  `grid`'s used likelihood stays clearly positive (minimum ≥ 0.24). The truncation problem of
+  peaked 3D likelihoods does not arise at these concentrations.
+
+Analysis: `sweep_analysis.py` (likelihood section) and `analyse_2d.py` in the analysis
+directory (`/gpfs/work3/1/hpmlprjs/partial_escnn/analysis`). Its report embeds these tables.
+See its README ("How the analysis runs, and what to keep in mind") for the pipeline and its
+limits:
+- which λ is analysed;
+- Monte Carlo error;
+- the functional check covers only the synthetic tasks and ModelNet;
+- the report's sphere plots and viewer cover only the first round.
+
+---
+
+## 14. Breaking equivariance only partly: rotations about one axis
+
+Can the learnt likelihood keep the rotations about one axis and break the others? The ideal
+λ is uniform on the subgroup SO(2)_z and suppressed elsewhere. Two tasks have that answer:
+- **ModelNet10 / 40 with rotations about z only** (`--rot_train z --rot_test z,so3`): the
+  objects are upright, so rotating about the vertical axis keeps the label, and tilting does
+  not.
+- **`synthetic_tilt`** (`data/synthetic_points.py`): the label is the rod's elevation above the
+  xy-plane (0 / 45 / 90°) with a uniformly random azimuth. It is invariant to rotations about
+  z (and to mirror planes containing z) by construction.
+
+**Runs:** learnable O(3) with the recommended setup (`-L 2 -L_out 4 --eq_warmup 10`) with `grid`
+and with `square`, plus two fixed references: O(3), and the new `-g SO2z` (`rot2dOnR3`,
+rotations about z only: the ideal fixed architecture).
+
+**Analysis:** `analyse.axis_profile` and the last section of `sweep_analysis.py`:
+- eq(h) for rotations about z and about x / y;
+- eq(h) for the mirrors containing z and the xy-plane mirror;
+- the preferred rotation axis (largest eigenvalue of the axis second moment, and |its
+  direction · z|; both near 1 means rotations about z are kept).
+
+**Other changes:**
+- the point networks type the surface normals with the gspace's action on R³
+  (`basespace_action`), which `SO2z` needs and which is unchanged for O(3);
+- `--rot_test` takes a comma-separated list.
+
+**Results** (test accuracy on aligned / z-rotated / SO(3)-rotated clouds; λ: least equivariant
+layer; axis: largest eigenvalue of the axis second moment and |its direction · z|):
+
+| task | fixed O(3) | fixed SO2z (ideal) | learnable, grid | learnable, square |
+|---|---|---|---|---|
+| ModelNet10, z-training | 0.74 / 0.74 / 0.76 | 0.88 / 0.90 / 0.19 | 0.88–0.90 / 0.89–0.90 / 0.21–0.23 | 0.87–0.90 / 0.89–0.91 / 0.19–0.24 |
+| ModelNet40, z-training | 0.68 / 0.68 / 0.68 | 0.85 / 0.85 / 0.14 | 0.84 / 0.83 / 0.16 | 0.84 / 0.84 / 0.16 |
+| synthetic tilt | 0.31 / – / 0.31 | 0.99 / – / 0.32 | 0.99 / – / 0.32 | 0.99 / – / 0.31–0.33 |
+
+| λ (min over layers) | eq(z 90°) | eq(x/y 90°) | eq(mirror ∋ z) | eq(mirror ⟂ z) | axis eigenvalue | \|axis · z\| |
+|---|---|---|---|---|---|---|
+| ModelNet10, grid | 0.88–0.89 | 0.84–0.86 | 0.83–0.84 | 0.83–0.86 | 0.38 | 0.97–0.98 |
+| ModelNet10, square | 0.75–0.77 | 0.67–0.70 | 0.63–0.68 | 0.63–0.69 | 0.41 | 0.99 |
+| ModelNet40, grid | 0.27 | 0.26 | 0.15 | 0.15 | 0.64 | 0.65 |
+| ModelNet40, square | 0.31 | 0.29 | 0.15 | 0.13 | 0.58 | 0.63 |
+| tilt, grid | 0.84–0.90 | 0.82–0.84 | 0.81–0.84 | 0.79–0.86 | 0.39–0.42 | 0.93–0.99 |
+| tilt, square | 0.74–0.78 | 0.69–0.70 | 0.66–0.68 | 0.65–0.69 | 0.40–0.41 | 0.96–0.99 |
+
+- **As a function, the learnable network finds the right symmetry.** It matches the ideal fixed
+  SO2z network on every task: robust to rotations about z, failing under tilts (SO(3) test at
+  the SO2z level), and far above fixed O(3), which cannot use the upright orientation.
+- **λ gets the direction right, but not the shape.**
+  - *Direction:* on ModelNet10 and the tilt task the preferred rotation axis is z in every seed
+    and both normalisations (|axis · z| 0.93–0.99). Unlike the arbitrary axis on SO(3)-augmented
+    data, this axis means something.
+  - *Shape:* λ is only weakly concentrated on that axis (eigenvalue 0.38–0.42; 1 would be a pure
+    SO(2)_z ridge). Rotations about z stay only somewhat more equivariant than rotations about x
+    / y (grid: 0.88–0.89 against 0.84–0.86 on ModelNet10).
+  - *Mirrors:* the mirrors containing z are as broken as the xy-plane mirror, although the tilt
+    task is symmetric under them.
+  - *Why:* λ breaks the z rotations as well, only less, and the network then learns the z
+    invariance from the rotated training data. That is the same unneeded breaking as on
+    SO(3)-augmented data, limited here but not removed by the warm-up.
+- **ModelNet40 breaks almost everything** (eq down to 0.13–0.31, axis not aligned with z: 0.63–0.65)
+  and still reaches the SO2z accuracy on z-rotated clouds: there the invariance comes from the
+  weights, not from λ.
+- **`square` relaxes more than `grid`** (as on the other tasks) with the same direction, and
+  shows the z preference a little more clearly (gap between z and x / y rotations 0.07–0.09
+  against 0.02–0.04).
+- **What would sharpen the subgroup structure:**
+  - a stronger regulariser against breaking that the data does not need (KL weight, a longer
+    warm-up);
+  - a prior favouring λ that is constant along a subgroup;
+  - a larger band limit (`L_out`), so a ridge along SO(2)_z can be represented more sharply
+    than at L 2.
