@@ -61,6 +61,7 @@ from util import (
     set_seed,
     RPPConv_L2,
     save_run_stats,
+    configure_likelihood,
 )
 
 # print(torch.backends.opt_einsum.enabled)
@@ -733,6 +734,10 @@ def create_config(args, iteration):
         conv_wd=args.conv_wd,
         basic_wd=args.basic_wd,
         kl_estimator="legacy" if args.legacy_kl else "auto",
+        likelihood=args.likelihood,
+        legacy_kl=args.legacy_kl,
+        pd=args.pd,
+        eq_subgroup=args.eq_subgroup,
     )
     return config
 
@@ -849,7 +854,9 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
-        "--no_norm", action="store_false", help="does not normalise basis if set"
+        "--no_norm", action="store_true",
+        help="do not normalise the learnable bases (until 2026-10-22 this flag was inverted: "
+             "runs without it had unnormalised bases)"
     )
 
     parser.add_argument(
@@ -974,17 +981,21 @@ if __name__ == "__main__":
         default=None,
         help="write timings, peak memory and the learnt likelihoods to this file (torch.save)",
     )
+    parser.add_argument("--eq_subgroup", default=None,
+                        help="constrain the learnt likelihoods to be invariant under a subgroup, so the layers can break "
+                             "the symmetry only down to it: a name from util.EQ_SUBGROUPS (O2: so2, c2, c4, c8, d1, d2, "
+                             "d4; SO2: c2, c4, c8) or an escnn subgroup id; c4 keeps every layer exactly 90-degree "
+                             "equivariant (needs L >= 4 for any freedom; benchmarks/README.md section 19)")
+    parser.add_argument("--pd", action="store_true",
+                        help="parametrise the learnt likelihoods as positive-definite functions (escnn2.kernels.irreps_mapping."
+                             "POSITIVE_DEFINITE; benchmarks/README.md section 18)")
 
     args = parser.parse_args()
     AMP_MODE = args.amp
     USE_AMP = args.amp != "off"
     AMP_DTYPE = torch.bfloat16 if (DEVICE == "cpu" or args.amp == "bf16") else torch.float16
     SAVE_STATS = args.save_stats
-    import escnn2.kernels.irreps_mapping as _irreps_mapping
-    _irreps_mapping.LIKELIHOOD = args.likelihood
-    if args.legacy_kl:
-        import escnn2.kernels.irreps_mapping as _irreps_mapping
-        _irreps_mapping.KL_ESTIMATOR = "legacy"
+    configure_likelihood(vars(args))
 
     for iteration in args.iterations:
         config = create_config(args, iteration)

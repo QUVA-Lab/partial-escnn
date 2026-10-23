@@ -33,6 +33,9 @@ import random
 
 from util import (
     Rotate90Transform,
+    configure_likelihood,
+    drop_eq_grads,
+    save_run_stats,
     get_kl_loss,
     get_shift_loss,
     get_irrepsmaps,
@@ -218,9 +221,11 @@ def train_nn(
 
     irrepmaps = get_irrepsmaps(model)
 
-    log_learned_equivariance(irrepmaps, 0, config)
+    if config.mode_wandb != "disabled":
+        log_learned_equivariance(irrepmaps, 0, config)
 
     max_validate_acc, max_test_acc = 0, 0
+    stats = dict(epochs=[])
 
     for epoch in range(epochs):
         start_time = time.time()
@@ -268,6 +273,8 @@ def train_nn(
                     loss += reg
 
             scaler.scale(loss).backward()
+            if epoch < config.eq_warmup:
+                drop_eq_grads(irrepmaps)
             scaler.step(optimizer)
             scaler.update()
             optimizer.zero_grad(set_to_none=True)
@@ -289,6 +296,9 @@ def train_nn(
         print(
             f"Epoch {epoch}: test loss {test_loss:.4f} test acc:{test_acc:.4f} aug loss: {test_aug_loss:.4f} aug test acc: {test_aug_acc:.4f}"
         )
+        stats["epochs"].append(dict(train_loss=running_ep_loss / (i + 1), train_acc=running_acc / (i + 1),
+                                    test_acc=test_acc, aug_test_acc=test_aug_acc, val_acc=val_aug_acc,
+                                    train_s=time.time() - start_time))
         print("\n########################################################")
         wandb.log(
             {
@@ -315,6 +325,7 @@ def train_nn(
         if augment_test_loaders is not None:
             for symmetry, loader in augment_test_loaders.items():
                 test_loss, test_acc = test_nn(model, loader, loss_fn)
+                stats["epochs"][-1][f"test_acc_{symmetry}"] = test_acc
                 print(symmetry, test_acc)
                 wandb.log(
                     {
@@ -323,9 +334,16 @@ def train_nn(
                     step=epoch + 1,
                 )
 
-        log_learned_equivariance(irrepmaps, epoch + 1, config)
-
-        log_confusion_matrix(model, aug_loader)
+        if config.mode_wandb != "disabled":
+            log_learned_equivariance(irrepmaps, epoch + 1, config)
+            log_confusion_matrix(model, aug_loader)
+    if config.save_stats:
+        save_run_stats(config.save_stats, stats, irrepmaps, max_val_acc=max_validate_acc,
+                       max_test_acc=max_test_acc, max_aug_test_acc=max_aug_test_acc)
+    if config.save_model:
+        torch.save({"state_dict": model.state_dict(), "config": dict(config.items())}, config.save_model)
+    if config.mode_wandb == "disabled":
+        return
     if config.iteration == 0:
         log_equivariance_error(model, config, test_loader)
     save_and_log_model(dict(config), model, optimizer)
@@ -607,6 +625,13 @@ def create_config(args, iteration):
         invariant=args.invariant,
         implicit=args.implicit,
         implicit_layers=args.implicit_layers,
+        likelihood=args.likelihood,
+        legacy_kl=args.legacy_kl,
+        pd=args.pd,
+        eq_subgroup=args.eq_subgroup,
+        eq_warmup=args.eq_warmup,
+        save_stats=args.save_stats,
+        save_model=args.save_model,
     )
     return config
 
@@ -753,7 +778,9 @@ if __name__ == "__main__":
     )
 
     parser.add_argument(
-        "--no_norm", action="store_false", help="does not normalise basis if set"
+        "--no_norm", action="store_true",
+        help="do not normalise the learnable bases (until 2026-10-22 this flag was inverted: "
+             "runs without it had unnormalised bases)"
     )
 
     parser.add_argument(
@@ -835,7 +862,25 @@ if __name__ == "__main__":
         help="number of layers for implicit MLP",
     )
 
+    parser.add_argument("--likelihood", default="grid", choices=["grid", "quadrature", "square", "sos"],
+                        help="normalisation of the learnt likelihoods (escnn2.kernels.irreps_mapping.LIKELIHOOD; "
+                             "square / sos need L_out >= 2 L; benchmarks/README.md section 13)")
+    parser.add_argument("--legacy_kl", action="store_true", help="the original KL estimator (benchmarks/README.md section 11)")
+    parser.add_argument("--pd", action="store_true",
+                        help="parametrise the learnt likelihoods as positive-definite functions: mode exactly at the identity "
+                             "(the gauge the alignment loss fixes) and a high value at h only if the layer is nearly "
+                             "h-equivariant (escnn2.kernels.irreps_mapping.POSITIVE_DEFINITE; benchmarks/README.md section 18)")
+    parser.add_argument("--eq_warmup", type=int, default=0, help="keep the likelihoods uniform for this many epochs")
+    parser.add_argument("--eq_subgroup", default=None,
+                        help="constrain the learnt likelihoods to be invariant under a subgroup, so the layers can break "
+                             "the symmetry only down to it: a name from util.EQ_SUBGROUPS (O2: so2, c2, c4, c8, d1, d2, "
+                             "d4; SO2: c2, c4, c8) or an escnn subgroup id; c4 keeps every layer exactly 90-degree "
+                             "equivariant (needs L >= 4 for any freedom; benchmarks/README.md section 19)")
+    parser.add_argument("--save_stats", default=None, help="write the accuracies and the learnt likelihoods to this file")
+    parser.add_argument("--save_model", default=None, help="write the final state_dict and config to this file")
+
     args = parser.parse_args()
+    configure_likelihood(vars(args))
     for iteration in args.iterations:
         config = create_config(args, iteration)
         model_pipeline(config, args.mode_wandb)

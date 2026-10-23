@@ -42,6 +42,10 @@ from util import (  # noqa: E402
     log_learned_equivariance,
     save_run_stats,
     set_seed,
+    configure_likelihood,
+    head_norm_of,
+    get_calibration_loss,
+    get_nesting_loss,
 )
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -100,6 +104,7 @@ def build_model(config, n_classes):
         normalise_basis=config.normalization,
         iteration=config.iteration,
         activation=config.activation,
+        head_norm=head_norm_of(config),
     ).to(DEVICE)
 
 
@@ -138,10 +143,12 @@ def train(config):
     if DEVICE == "cuda":
         torch.cuda.reset_peak_memory_stats()
     best_acc = 0.0
+    calib_rng = np.random.default_rng(config.iteration)
+    nest_rng = np.random.default_rng(config.iteration + 1)
     for epoch in range(config.epochs):
         model.train()
         start = time.time()
-        run_loss = run_acc = run_kl = run_klu = run_shift = 0.0
+        run_loss = run_acc = run_kl = run_klu = run_shift = run_nest = 0.0
         i = 0  # also used after the loop
         t_prev = time.perf_counter()
         for i, data in enumerate(train_loader):
@@ -156,6 +163,14 @@ def train(config):
                          + config.kl_div * kl_loss + config.kl_uniform * kl_uniform)
                 if config.class_fn:
                     total = total + config.class_fn * get_class_function_loss(irrepmaps)
+                if getattr(config, "calib", 0) and epoch >= config.eq_warmup:
+                    calib, _, _ = get_calibration_loss(model, data, irrepmaps, config.group,
+                                                       lambda m, d: forward(m, d)[0], config.calib_k, calib_rng)
+                    total = total + config.calib * calib
+                if getattr(config, "nest", 0) and epoch >= config.eq_warmup:
+                    nest = get_nesting_loss(irrepmaps, config.group, config.nest_k, nest_rng)
+                    total = total + config.nest * nest
+                    run_nest += float(nest)
             scaler.scale(total).backward()
             if epoch < config.eq_warmup:
                 drop_eq_grads(irrepmaps)
@@ -178,7 +193,7 @@ def train(config):
         test_loss, test_acc = results[config.rot_test.split(",")[-1]]
         best_acc = max(best_acc, test_acc)
         stats["epochs"].append(dict(train_s=train_s, iters=n, train_loss=run_loss / n, train_acc=run_acc / n,
-                                    test_loss=test_loss, test_acc=test_acc,
+                                    test_loss=test_loss, test_acc=test_acc, nest=run_nest / n,
                                     **{f"test_acc_{rot}": acc for rot, (_, acc) in results.items()}))
         print(f"Epoch {epoch}: train loss {run_loss / n:.4f} acc {run_acc / n:.4f} | test acc "
               + ", ".join(f"{rot} {acc:.4f}" for rot, (_, acc) in results.items()) + f" | {train_s:.1f}s")
@@ -235,6 +250,30 @@ def main():
     p.add_argument("--save_stats", default=None,
                    help="write timings, peak memory and the learnt likelihoods to this file")
     p.add_argument("--save_model", default=None, help="write the final state_dict and config to this file")
+    p.add_argument("--no_head_bn", action="store_true", help="same as --head_norm none: no batch norm in the classification head")
+    p.add_argument("--head_norm", default=None, choices=["bn", "bn_noaffine", "none", "spectral"],
+                   help="normalisation of the head (default bn; see networks_point.SteerablePointNet); controls how far "
+                        "the head can amplify a small leak of non-equivariance (benchmarks/README.md section 16)")
+    p.add_argument("--eq_subgroup", default=None,
+                   help="constrain the learnt likelihoods to be invariant under a subgroup, so the layers can break "
+                        "the symmetry only down to it: a name from util.EQ_SUBGROUPS (O3: so2, so2xc2, cone, dih, cyl, "
+                        "d2h, so3) or an escnn subgroup id (benchmarks/README.md section 16)")
+    p.add_argument("--eq_axis", default="z", choices=["z", "learn", "shared"],
+                   help="with --eq_subgroup: the subgroup's axis is z, or learnt (initialised at random): per layer "
+                        "(learn) or one axis for the whole network (shared)")
+    p.add_argument("--calib", type=float, default=0.0,
+                   help="weight of the self-calibration loss: the likelihoods' degree of equivariance of the network "
+                        "is pulled towards the one measured on the batch (util.get_calibration_loss; classification "
+                        "only; benchmarks/README.md section 16)")
+    p.add_argument("--calib_k", type=int, default=2, help="random group elements per step for --calib")
+    p.add_argument("--nest", type=float, default=0.0,
+                   help="weight of the nesting loss: penalises a layer for being more equivariant to an element than "
+                        "the previous layer (util.get_nesting_loss; SO3/O3; benchmarks/README.md section 17)")
+    p.add_argument("--nest_k", type=int, default=4, help="random group elements per step for --nest")
+    p.add_argument("--pd", action="store_true",
+                   help="parametrise the learnt likelihoods as positive-definite functions: mode exactly at the identity "
+                        "(the gauge the alignment loss fixes) and a high value at h only if the layer is nearly "
+                        "h-equivariant (escnn2.kernels.irreps_mapping.POSITIVE_DEFINITE; benchmarks/README.md section 18)")
     p.add_argument("--likelihood", default="grid", choices=["grid", "quadrature", "smoothed", "square", "sos"],
                    help="normalisation of the learnt likelihoods (SO(3)/O(3)); see escnn2.kernels.irreps_mapping.LIKELIHOOD "
                         "and benchmarks/README.md section 13")
@@ -249,11 +288,7 @@ def main():
                         "experimental, was unstable in tests")
     args = p.parse_args()
     assert all(r in ("none", "z", "so3") for r in args.rot_test.split(",")), args.rot_test
-    import escnn2.kernels.irreps_mapping as irreps_mapping
-    irreps_mapping.LIKELIHOOD = args.likelihood
-    if args.legacy_kl:
-        import escnn2.kernels.irreps_mapping as irreps_mapping
-        irreps_mapping.KL_ESTIMATOR = "legacy"
+    configure_likelihood(vars(args))
 
     for iteration in args.iterations:
         config = dict(vars(args), iteration=iteration)

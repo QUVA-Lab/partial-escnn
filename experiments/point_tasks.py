@@ -54,6 +54,10 @@ from util import (  # noqa: E402
     log_learned_equivariance,
     save_run_stats,
     set_seed,
+    configure_likelihood,
+    head_norm_of,
+    get_calibration_loss,
+    get_nesting_loss,
 )
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -167,7 +171,7 @@ def build_model(config, n_out):
                   learn_eq=config.learn_eq, one_eq=config.one_eq, L_in=config.L_in, L_out=config.L_out,
                   normalise_basis=config.normalization, iteration=config.iteration,
                   activation=config.activation)
-    head = dict(head_bn=not config.no_head_bn)
+    head = dict(head_norm=head_norm_of(config))
     if config.task == "shapenet":
         return SteerablePointSegNet(n_parts=n_out, n_categories=SHAPENET_CATEGORIES, **common).to(DEVICE)
     if config.task == "qm9":
@@ -259,10 +263,12 @@ def train(config):
     best = float("inf") if lower_better else -float("inf")
     best_val = float("inf")
     test_at_best_val = None
+    calib_rng = np.random.default_rng(config.iteration)
+    nest_rng = np.random.default_rng(config.iteration + 1)
     for epoch in range(config.epochs):
         model.train()
         start = time.time()
-        run_loss = run_kl = run_klu = run_shift = 0.0
+        run_loss = run_kl = run_klu = run_shift = run_nest = 0.0
         i = 0
         for i, data in enumerate(train_loader):
             t0 = time.perf_counter()
@@ -275,6 +281,16 @@ def train(config):
                          + config.kl_div * kl_loss + config.kl_uniform * kl_uniform)
                 if config.class_fn:
                     total = total + config.class_fn * get_class_function_loss(irrepmaps)
+                if config.calib and epoch >= config.eq_warmup:
+                    assert config.task.startswith("synthetic"), "--calib: classification tasks only"
+                    calib, _, _ = get_calibration_loss(model, data, irrepmaps, config.group,
+                                                       lambda m, d: forward(m, d, config.task)[0], config.calib_k,
+                                                       calib_rng)
+                    total = total + config.calib * calib
+                if getattr(config, "nest", 0) and epoch >= config.eq_warmup:
+                    nest = get_nesting_loss(irrepmaps, config.group, config.nest_k, nest_rng)
+                    total = total + config.nest * nest
+                    run_nest += float(nest)
             scaler.scale(total).backward()
             if epoch < config.eq_warmup:
                 drop_eq_grads(irrepmaps)
@@ -295,7 +311,8 @@ def train(config):
         results = {rot: evaluate(model, loader, config, amp_dtype, extra) for rot, loader in test_loaders.items()}
         test_loss, test_metric = results[config.rot_test.split(",")[-1]]
         best = min(best, test_metric) if lower_better else max(best, test_metric)
-        ep = dict(train_s=train_s, iters=n, train_loss=run_loss / n, test_loss=test_loss, test_metric=test_metric,
+        ep = dict(train_s=train_s, iters=n, train_loss=run_loss / n, nest=run_nest / n, test_loss=test_loss,
+                  test_metric=test_metric,
                   **{f"test_metric_{rot}": m for rot, (_, m) in results.items()})
         msg = ""
         if "val" in extra:
@@ -380,16 +397,35 @@ def main():
     p.add_argument("--class_fn", type=float, default=0.0,
                    help="weight of the penalty on the likelihoods' non-class-function part (conjugation-variant); "
                         "experimental, was unstable in tests")
-    p.add_argument("--no_head_bn", action="store_true", help="no batch norm in the classification / regression head")
+    p.add_argument("--no_head_bn", action="store_true", help="same as --head_norm none: no batch norm in the classification / regression head")
+    p.add_argument("--head_norm", default=None, choices=["bn", "bn_noaffine", "none", "spectral"],
+                   help="normalisation of the head (default bn; see networks_point.SteerablePointNet); controls how far "
+                        "the head can amplify a small leak of non-equivariance (benchmarks/README.md section 16)")
+    p.add_argument("--eq_subgroup", default=None,
+                   help="constrain the learnt likelihoods to be invariant under a subgroup, so the layers can break "
+                        "the symmetry only down to it: a name from util.EQ_SUBGROUPS (O3: so2, so2xc2, cone, dih, cyl, "
+                        "d2h, so3) or an escnn subgroup id (benchmarks/README.md section 16)")
+    p.add_argument("--eq_axis", default="z", choices=["z", "learn", "shared"],
+                   help="with --eq_subgroup: the subgroup's axis is z, or learnt (initialised at random): per layer "
+                        "(learn) or one axis for the whole network (shared)")
+    p.add_argument("--calib", type=float, default=0.0,
+                   help="weight of the self-calibration loss: the likelihoods' degree of equivariance of the network "
+                        "is pulled towards the one measured on the batch (util.get_calibration_loss; classification "
+                        "only; benchmarks/README.md section 16)")
+    p.add_argument("--calib_k", type=int, default=2, help="random group elements per step for --calib")
+    p.add_argument("--nest", type=float, default=0.0,
+                   help="weight of the nesting loss: penalises a layer for being more equivariant to an element than "
+                        "the previous layer (util.get_nesting_loss; SO3/O3; benchmarks/README.md section 17)")
+    p.add_argument("--nest_k", type=int, default=4, help="random group elements per step for --nest")
+    p.add_argument("--pd", action="store_true",
+                   help="parametrise the learnt likelihoods as positive-definite functions: mode exactly at the identity "
+                        "(the gauge the alignment loss fixes) and a high value at h only if the layer is nearly "
+                        "h-equivariant (escnn2.kernels.irreps_mapping.POSITIVE_DEFINITE; benchmarks/README.md section 18)")
     args = p.parse_args()
     if args.rot_test is None:
         args.rot_test = "none" if args.task.startswith("synthetic") else "so3"
     assert all(r in ("none", "z", "so3") for r in args.rot_test.split(",")), args.rot_test
-    import escnn2.kernels.irreps_mapping as irreps_mapping
-    irreps_mapping.LIKELIHOOD = args.likelihood
-    if args.legacy_kl:
-        import escnn2.kernels.irreps_mapping as irreps_mapping
-        irreps_mapping.KL_ESTIMATOR = "legacy"
+    configure_likelihood(vars(args))
 
     for iteration in args.iterations:
         config = dict(vars(args), iteration=iteration)
