@@ -25,6 +25,11 @@ _RECOMPUTE_FT: Dict["IrrepsMapFourierBLact", bool] = {}
 # Helper function to keep track of irrepmaps that have undergone backprop.
 def set_grad_flag(irrepsmap, _):
     _RECOMPUTE_FT[irrepsmap] = True
+    # a cached SUBGROUP projector holds this step's autograd graph: never reuse it after a backward
+    if "parametrizations" in irrepsmap._modules:
+        for p in irrepsmap.parametrizations.fts_in:
+            if hasattr(p, "_cache"):
+                p._cache.clear()
 
 
 # The same dict, under the name existing code uses.
@@ -69,6 +74,290 @@ KL_QUADRATURE_POINTS = 16384
 # "quadrature", "square" and "sos" also apply to SO(2)/O(2); "smoothed" is SO(3)/O(3) only.
 LIKELIHOOD = "grid"
 SOS_COMPONENTS = 3
+
+# Restrict every learnt likelihood to be invariant under a subgroup K of its group, so a
+# layer can break the symmetry only down to K (read when an irrepmap is constructed):
+#   None                   unrestricted (default)
+#   (sg_id, axis)          sg_id an escnn subgroup id of the group (e.g. for O(3):
+#                          (False, False, -1) = SO(2) about z, ('cone', -1) = O(2) with
+#                          the mirrors containing z, (True, True, -1) = O(2) x C2, the
+#                          symmetry of an undirected z axis). The second entry is the axis:
+#                          "z" (as given), or (SO(3)/O(3)) K conjugated by a learnt rotation R,
+#                          K_R = R K R^-1, initialised at random: "learn" (one R per irrep map)
+#                          or "shared" (one R for the whole network). False / True mean "z" /
+#                          "learn".
+# A layer is exactly h-equivariant iff lambda(h^-1 g) = lambda(g) for all g (the kernel is
+# the lambda-average of g . k0; checked on the layers, benchmarks/test_subgroup.py). With
+# lambda = A f the translate is f -> rho(h) f (rho the spectral regular representation the
+# coefficients live in), so K-invariance is f in the rho|_K-invariant subspace. fts_in is
+# parametrised through the orthogonal projector onto it (torch.nn.utils.parametrize: every
+# use of fts_in sees the projected value) and fts_out is projected after the normalisation.
+# (Before the Fourier-convention fix below the layers used lambda(g^-1), up to scaling, so
+# this was right-invariance of lambda.) See benchmarks/README.md section 16.
+SUBGROUP: Optional[Tuple[Any, Union[str, bool]]] = None
+
+# Constrain every learnt likelihood to be a positive-definite function (read when an irrepmap
+# is constructed; class PSDProjection). The Fourier blocks int f psi of the logits ("grid",
+# "quadrature", "smoothed": every nontrivial irrep, the constant stays free) or of f ("square":
+# every irrep) are kept symmetric positive semidefinite. Then (Bochner) f is positive definite:
+# its maximum is at the identity, f(g^-1) = f(g), and by Krein's inequality
+# |f(h^-1 g) - f(g)|^2 <= 2 f(e) (f(e) - f(h)), so a value near the peak at h means the layer
+# is nearly h-equivariant. exp and squares of positive-definite functions are positive
+# definite, so lambda is too: exactly for "square", up to the grid fit's error for the softmax
+# normalisations. This fixes exactly the gauge the alignment loss fixes softly (where the mode
+# sits). Enforced by projection (projected gradient descent): fts_in stays a free parameter and
+# is projected onto the cone (symmetric part, negative eigenvalues clipped) whenever the map
+# refreshes, i.e. once after every update, before it is used. A factorisation B B^T does not
+# work: at the uniform start B = 0 is a saddle, blocks that shrink once never regrow under Adam,
+# and the likelihoods stayed almost uniform (benchmarks/README.md section 18). Uniform lambda
+# (all nontrivial blocks 0) is in the cone, so training starts exactly equivariant. Not with
+# "sos" or SUBGROUP.
+POSITIVE_DEFINITE = False
+
+
+def _invariant_projector(rho: Representation, sg_id) -> np.ndarray:
+    """Orthogonal projector onto the vectors fixed by ``rho`` restricted to subgroup ``sg_id``."""
+    res = rho.restrict(sg_id)
+    trivial = res.group.trivial_representation.id
+    Q = res.change_of_basis
+    cols, pos = [], 0
+    for irr in res.irreps:
+        d = res.group.irrep(*irr).size
+        if irr == trivial:
+            cols.append(pos)
+        pos += d
+    Qt = Q[:, cols]
+    return Qt @ Qt.T
+
+
+def _rotation_generators(G: Group, rho: Representation, t: float = 0.1) -> np.ndarray:
+    """``(3, n, n)`` generators J_k with rho(exp(v)) = expm(sum_k v_k J_k) for rotations
+    (rotation vector v), from a matrix logarithm at a small angle (as sampling_matrix_so3)."""
+    from scipy.linalg import logm
+    J = []
+    for k in range(3):
+        v = np.zeros(3)
+        v[k] = t
+        g = G.element((0, v), param="EV") if isinstance(G, O3) else G.element(v, param="EV")
+        J.append(np.real(logm(rho(g))) / t)
+    return np.stack(J)
+
+
+# The likelihood the layers use (2026-10-21 fix). lambda(g) = A(g) f is defined by the
+# sampling matrix A of escnn's Fourier convention (fouriernonliniearity._build_kernel,
+# copied from escnn's FourierPointwise): lambda(g) = sum_psi sqrt(d_psi) tr(F_psi psi(g)),
+# i.e. F_psi = sqrt(d_psi) int lambda(g) psi(g)^T dg. The Wigner-Eckart solution of the
+# lambda-averaged kernel needs lambda_hat(psi) = int lambda(g) psi(g) dg. Until the fix the
+# blocks F_psi were handed over as they are, so the layers used
+#     lambda_layer(g) = sum_psi sqrt(d_psi) [psi-part of lambda](g^-1)
+# (SO(2): sqrt(2) lambda(g), no inversion): the argument inverted and every non-trivial
+# component scaled by sqrt(d), about twice as peaked as the normalised, regularised and
+# analysed lambda, and not non-negative even for LIKELIHOOD="square". Now the solver gets
+# int lambda(g) psi(g) dg exactly (_fourier_block_maps), so the layers use lambda itself
+# and are h-equivariant iff lambda(h^-1 g) = lambda(g). See benchmarks/README.md section 15.
+_BLOCK_MAP_CACHE: Dict[Any, Dict] = {}
+
+
+def _fourier_block_maps(group: Group, irreps: List) -> Dict:
+    """``{psi.id: W_psi}``, ``W_psi`` of shape ``(d*d, n_psi)``: for lambda = A f (A the
+    sampling matrix of ``irreps``), vec(int lambda(g) psi(g) dg) = W_psi f_psi, with f_psi
+    the coefficients of psi (row-major vec). Exact: the psi-part of lambda is K vec(psi(g))
+    for a constant K (least squares on random elements; the relation is exact), and
+    int vec(psi) vec(psi)^T dg is the projector onto the commutant of psi."""
+    key = (str(group), tuple(irreps))
+    if key in _BLOCK_MAP_CACHE:
+        return _BLOCK_MAP_CACHE[key]
+    psis = [group.irrep(*i) for i in irreps]
+    n = 3 * max(p.size for p in psis) ** 2 + 20
+    if isinstance(group, (SO3, O3)):
+        from scipy.spatial.transform import Rotation
+        rv = Rotation.random(n, random_state=0).as_rotvec()
+        fl = np.random.default_rng(0).integers(0, 2, n) if isinstance(group, O3) else None
+        A = sampling_matrix_so3(group, irreps, rv, fl)
+        elems = [group.element((int(f), v), param="EV") if fl is not None else group.element(v, param="EV")
+                 for f, v in zip(fl if fl is not None else [0] * n, rv)]
+    else:
+        state = np.random.get_state()
+        np.random.seed(0)
+        try:
+            elems = [group.sample() for _ in range(n)]
+        finally:
+            np.random.set_state(state)
+        A = InvFourier(gspaces.no_base_space(group), channels=1, irreps=irreps, grid=elems).A.double().numpy()
+    out, pos = {}, 0
+    for psi in psis:
+        d = psi.size
+        n_psi = d * d // psi.sum_of_squares_constituents
+        V = np.stack([psi(g).reshape(-1) for g in elems])                 # (n, d*d)
+        Kt, *_ = np.linalg.lstsq(V, A[:, pos:pos + n_psi], rcond=None)    # (d*d, n_psi)
+        err = np.abs(V @ Kt - A[:, pos:pos + n_psi]).max()
+        assert err < 1e-6, f"likelihood not linear in psi{psi.id}: residual {err:.1e}"
+        E = psi.endomorphism_basis().reshape(psi.sum_of_squares_constituents, -1)
+        U, _ = np.linalg.qr(E.T)                                          # orthonormal commutant basis
+        Proj = (U @ U.T).reshape(d, d, d, d)                              # int psi(g) (x) psi(g) dg
+        P = Proj.transpose(0, 2, 1, 3).reshape(d * d, d * d)              # int vec(psi) vec(psi)^T dg
+        out[psi.id] = P @ Kt
+        pos += n_psi
+    _BLOCK_MAP_CACHE[key] = out
+    return out
+
+
+def translation_matrices(group: Group, irreps: List, elements: List[GroupElement]) -> np.ndarray:
+    """``(len(elements), n, n)`` matrices rho(h) with lambda(h^-1 g) = A(g) rho(h) f for lambda = A f:
+    the translates whose overlap with lambda is the degree of h-equivariance of the layer."""
+    rho = group.spectral_regular_representation(*irreps)
+    return np.stack([rho(h) for h in elements])
+
+
+def legacy_layer_coefficients(group: Group, irreps: List, fts_out: torch.Tensor) -> torch.Tensor:
+    """For a run made before the Fourier-convention fix (see _fourier_block_maps): the
+    coefficients, in the current convention (lambda = A f), of the likelihood its layers
+    actually used, lambda_layer. The old code handed the solver the blocks
+    einsum(endomorphism basis, f_psi) where int lambda(g) psi(g) dg belongs; lambda_layer is the
+    function with those Fourier blocks: f' = W^+ vec(old block)."""
+    maps = _fourier_block_maps(group, irreps)
+    out, pos = [], 0
+    f = fts_out.detach().double().cpu()
+    for irr in irreps:
+        psi = group.irrep(*irr)
+        d, s_ = psi.size, psi.sum_of_squares_constituents
+        n_psi = d * d // s_
+        E = torch.from_numpy(psi.endomorphism_basis()).double()
+        old = torch.einsum("knm, ml -> nkl", E, f[pos:pos + n_psi].view(d, d // s_)).reshape(-1)
+        W = torch.from_numpy(maps[psi.id])
+        out.append(torch.linalg.lstsq(W, old[:, None]).solution[:, 0])
+        pos += n_psi
+    return torch.cat(out)
+
+
+class LearntAxis(torch.nn.Module):
+    """The learnt rotation R (rotation vector ``axis_rotation``) that moves a SUBGROUP's z axis:
+    K_R = R K R^-1. Initialised at random (seeded). One per irrep map ("learn"), or one per
+    network shared by all its maps ("shared", see ``SubgroupProjection``)."""
+
+    def __init__(self, seed: int = 0):
+        super().__init__()
+        from scipy.spatial.transform import Rotation
+        rv = Rotation.random(random_state=int(seed or 0) % 2**31).as_rotvec()
+        self.axis_rotation = torch.nn.Parameter(torch.as_tensor(rv, dtype=torch.get_default_dtype()))
+
+
+# LearntAxis instances for SUBGROUP axis "shared", keyed (group, layer_id // 100): the networks
+# offset their layer ids by 100 per model built in a process (id_generator), so this is one axis
+# per network, as the layer-id caches give one likelihood per layer.
+_SHARED_AXES: Dict[Any, LearntAxis] = {}
+
+
+class PSDProjection(torch.nn.Module):
+    """Projection of an irrep map's ``fts_in`` onto the coefficients of positive-definite
+    functions (``POSITIVE_DEFINITE``): per irrep psi of ``irreps`` the block M = int f psi (the
+    exact block map of ``_fourier_block_maps``) is replaced by the nearest (Frobenius) symmetric
+    PSD matrix and mapped back by the block map's pseudo-inverse (for an irrep of complex type
+    that keeps the commuting part, a I with a >= 0). ``skip_trivial``: leave the trivial
+    coefficient free (a softmax ignores the constant)."""
+
+    def __init__(self, group: Group, irreps: List, skip_trivial: bool):
+        super().__init__()
+        W = _fourier_block_maps(group, irreps)
+        dtype = torch.get_default_dtype()
+        self.skip_trivial = skip_trivial
+        self.sizes: List[int] = []
+        self.trivial: List[bool] = []
+        for i, irr in enumerate(irreps):
+            psi = group.irrep(*irr)
+            self.register_buffer(f"W_{i}", torch.as_tensor(W[psi.id], dtype=dtype))
+            self.register_buffer(f"Winv_{i}", torch.as_tensor(np.linalg.pinv(W[psi.id]), dtype=dtype))
+            self.sizes.append(psi.size)
+            self.trivial.append(psi.is_trivial())
+
+    @torch.no_grad()
+    def project(self, fts: torch.Tensor) -> torch.Tensor:
+        out, pos = [], 0
+        for i, (d, triv) in enumerate(zip(self.sizes, self.trivial)):
+            W = getattr(self, f"W_{i}")
+            n = W.shape[1]
+            c = fts[pos:pos + n]
+            pos += n
+            if triv and self.skip_trivial:
+                out.append(c)
+                continue
+            M = (W.to(c.dtype) @ c).view(d, d)
+            ev, V = torch.linalg.eigh((M + M.T) / 2)
+            M = (V * ev.clamp(min=0)) @ V.T
+            out.append(getattr(self, f"Winv_{i}").to(c.dtype) @ M.reshape(-1))
+        return torch.cat(out)
+
+
+class SubgroupProjection(torch.nn.Module):
+    """Parametrisation of an irrep map's ``fts_in`` onto the likelihoods invariant under a
+    subgroup K (see ``SUBGROUP``); :meth:`project_out` does the same for ``fts_out``.
+    ``axis``: "z" (K as given), "learn" (K_R with a learnt R per irrep map) or "shared" (one
+    learnt R for every irrep map of the network)."""
+
+    def __init__(self, group: Group, in_irreps: List, out_irreps: List, sg_id, axis: Union[str, bool] = "z",
+                 seed: int = 0):
+        super().__init__()
+        axis = {False: "z", True: "learn"}.get(axis, axis)
+        assert axis in ("z", "learn", "shared"), axis
+        self.sg_id = sg_id
+        self.axis_mode = axis
+        self.learn_axis = axis != "z"
+        dtype = torch.get_default_dtype()
+        rhos = [group.spectral_regular_representation(*irr) for irr in (in_irreps, out_irreps)]
+        for name, rho in zip(("in", "out"), rhos):
+            self.register_buffer(f"P_{name}", torch.as_tensor(_invariant_projector(rho, sg_id), dtype=dtype))
+        if self.learn_axis:
+            assert isinstance(group, (SO3, O3)), "a learnt axis needs SO(3) or O(3)"
+            for name, rho in zip(("in", "out"), rhos):
+                self.register_buffer(f"J_{name}", torch.as_tensor(_rotation_generators(group, rho), dtype=dtype))
+            if axis == "shared":
+                key = (str(group), int(seed or 0) // 100)
+                if key not in _SHARED_AXES:
+                    _SHARED_AXES[key] = LearntAxis(seed=key[1])
+                self.learnt_axis = _SHARED_AXES[key]
+            else:
+                self.learnt_axis = LearntAxis(seed=seed)
+        self._cache: Dict[str, Tuple[Any, torch.Tensor]] = {}
+
+    @property
+    def axis_rotation(self) -> torch.nn.Parameter:
+        return self.learnt_axis.axis_rotation
+
+    def projector(self, which: str = "in") -> torch.Tensor:
+        """Projector onto the coefficients of K-invariant likelihoods (with a learnt axis,
+        K_R = R K R^-1: rho(R) P rho(R)^T, computed once per value of the axis parameter)."""
+        P = getattr(self, f"P_{which}")
+        if not self.learn_axis:
+            return P
+        w = self.axis_rotation
+        key = (w._version, w.device, torch.is_grad_enabled())
+        hit = self._cache.get(which)
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        J = getattr(self, f"J_{which}")
+        # full precision under autocast: part of the likelihood path (benchmarks/README.md section 7)
+        with torch.autocast(device_type=P.device.type, enabled=False):
+            R = torch.linalg.matrix_exp(torch.einsum("k,kij->ij", w.to(J.dtype), J))
+            out = R @ P @ R.T
+        self._cache[which] = (key, out)
+        return out
+
+    def axis(self) -> np.ndarray:
+        """The image of the z axis under the learnt rotation (z without a learnt axis)."""
+        if not self.learn_axis:
+            return np.array([0.0, 0.0, 1.0])
+        from scipy.spatial.transform import Rotation
+        return Rotation.from_rotvec(self.axis_rotation.detach().cpu().double().numpy()).apply([0.0, 0.0, 1.0])
+
+    def forward(self, fts_in: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(device_type=fts_in.device.type, enabled=False):
+            return self.projector("in").to(fts_in.dtype) @ fts_in
+
+    def project_out(self, fts_out: torch.Tensor) -> torch.Tensor:
+        with torch.autocast(device_type=fts_out.device.type, enabled=False):
+            return self.projector("out").to(fts_out.dtype) @ fts_out
+
+
 _KL_GRID_CACHE: Dict[Any, torch.Tensor] = {}
 
 
@@ -342,12 +631,11 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # Fourier coefficients.
         self.psi_inds = {}
         self.out_size = 0
+        block_maps = _fourier_block_maps(group, self.out_irreps)
         for irrep in self.out_irreps:
             irrep = group.irrep(*irrep)
-            self.register_buffer(
-                f"endomorphism_{irrep.id}",
-                torch.from_numpy(irrep.endomorphism_basis()).float(),
-            )
+            # vec(int lambda(g) psi(g) dg) = W f_psi: the block the solver needs (see _fourier_block_maps)
+            self.register_buffer(f"_block_map_{irrep.id}", torch.from_numpy(block_maps[irrep.id]).float())
             d = irrep.size**2 // irrep.sum_of_squares_constituents
             self.psi_inds[irrep.id] = torch.tensor(
                 range(self.out_size, self.out_size + d)
@@ -363,6 +651,19 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # transform once forward pass.
         self.fts_in.register_hook(partial(set_grad_flag, self))
 
+        if SUBGROUP is not None:
+            assert LIKELIHOOD != "sos", "SUBGROUP does not constrain the extra functions of 'sos'"
+            from torch.nn.utils import parametrize
+            parametrize.register_parametrization(
+                self, "fts_in", SubgroupProjection(group, self.in_irreps, self.out_irreps, *SUBGROUP, seed=layer_id))
+            for p in self.likelihood_parameters():
+                p.register_hook(partial(set_grad_flag, self))
+
+        if POSITIVE_DEFINITE:
+            assert SUBGROUP is None, "POSITIVE_DEFINITE with SUBGROUP is not supported"
+            assert LIKELIHOOD != "sos", "POSITIVE_DEFINITE does not apply to the extra functions of 'sos'"
+            self.psd = PSDProjection(group, self.in_irreps, skip_trivial=self.likelihood_mode != "square")
+
         # Is the normalisation grid an exact quadrature rule for the band (A^T A / N
         # = I)? Then the legacy KL estimate is exact on it; see KL_ESTIMATOR.
         A = self.activation.A
@@ -372,6 +673,45 @@ class IrrepsMapFourierBLact(torch.nn.Module):
 
     # Cached instances of this class.
     _cached_instances = {}
+
+    @property
+    def subgroup(self) -> Optional[SubgroupProjection]:
+        """The SUBGROUP projection of this map's likelihood, if any."""
+        if not hasattr(self, "parametrizations"):
+            return None
+        return next((p for p in self.parametrizations.fts_in if isinstance(p, SubgroupProjection)), None)
+
+    @property
+    def positive_definite(self) -> bool:
+        """Is this map's likelihood constrained to positive-definite functions (POSITIVE_DEFINITE)?"""
+        return getattr(self, "psd", None) is not None
+
+    @torch.no_grad()
+    def project_positive_definite_(self):
+        """Project ``fts_in`` onto the positive-definite functions (no-op without POSITIVE_DEFINITE).
+        Called by every refresh, i.e. once after each update, before the likelihood is used."""
+        if self.positive_definite:
+            leaf = self._leaf()
+            leaf.copy_(self.psd.project(leaf.detach()))
+
+    def _leaf(self) -> torch.Tensor:
+        """The parameter behind ``fts_in`` (with SUBGROUP, ``fts_in`` is recomputed from it on
+        every access: use this for device / dtype checks on the hot path)."""
+        if hasattr(self, "parametrizations"):
+            return self.parametrizations.fts_in.original
+        return self.fts_in
+
+    def likelihood_parameters(self) -> List[torch.nn.Parameter]:
+        """The leaf parameters that define the likelihood: ``fts_in`` (with SUBGROUP its
+        unconstrained original and the learnt axis), and the extra functions of "sos"."""
+        out = [self._leaf()]
+        sg = self.subgroup
+        if sg is not None and sg.learn_axis:
+            out.append(sg.axis_rotation)
+        extra = getattr(self.activation, "extra", None)
+        if extra is not None:
+            out.append(extra)
+        return out
 
     def _quadrature_normalisation(self, mode: str) -> QuadratureNormalisation:
         """The normalisation of LIKELIHOOD ``mode`` on the KL quadrature points."""
@@ -653,12 +993,12 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # last computed inside torch.no_grad() (an eval pass, a normalisation probe)
         # the dirty flag was cleared along with it, so a subsequent training forward
         # would reuse a detached fts_out and never propagate a gradient to fts_in.
-        if _RECOMPUTE_FT[self] or self._dev != self.fts_in.device:
+        if _RECOMPUTE_FT[self] or self._dev != self._leaf().device:
             return True
         fts_out = getattr(self, "fts_out", None)
         return (
             torch.is_grad_enabled()
-            and self.fts_in.requires_grad
+            and self._leaf().requires_grad
             and fts_out is not None
             and fts_out.grad_fn is None
         )
@@ -674,6 +1014,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         after refreshing itself. Peers whose outputs end up unused get no gradient
         (see ``_BatchedFTSoftmaxFn``), so pulling one in has no side effects.
         """
+        self.project_positive_definite_()
         if not _fnl.FUSE_NORMALISATION or not isinstance(self.activation, FTSoftmaxNormalisation):
             peers = [self]
             # Call the tensor-level core directly: wrapping this in a GeometricTensor
@@ -684,12 +1025,14 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             peers = [self] + [
                 im for im in _RECOMPUTE_FT
                 if im is not self
-                and im.fts_in.device == self.fts_in.device
-                and im.fts_in.dtype == self.fts_in.dtype
+                and im._leaf().device == self._leaf().device
+                and im._leaf().dtype == self._leaf().dtype
                 and isinstance(im.activation, FTSoftmaxNormalisation)
                 and im._needs_refresh()
                 and im.activation.batch_key() == key
             ]
+            for im in peers[1:]:
+                im.project_positive_definite_()
             A_all, Ainv = _stacked_matrices([im.activation for im in peers])
             outs = normalise_batched(
                 [im.activation for im in peers], [im.fts_in for im in peers], A_all, Ainv
@@ -700,6 +1043,8 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             im.c = {}
             im.psi_fts = {}
             fts_out = fts_out.flatten()
+            if im.subgroup is not None:
+                fts_out = im.subgroup.project_out(fts_out)
             if "fts_out" in im._buffers:
                 im._buffers["fts_out"] = fts_out
             else:
@@ -709,14 +1054,15 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             else:
                 im.shift_loss = torch.tensor(0)
             _RECOMPUTE_FT[im] = False
-            im._dev = im.fts_in.device
+            im._dev = im._leaf().device
 
     def get_fourier_transforms(
         self, psis: List[IrreducibleRepresentation]
     ) -> List[torch.Tensor]:
         """
-        Computes/retrieves the normalized fourier transform coefficients for
-        each irrep in psis.
+        Computes/retrieves the Fourier coefficients int lambda(g) psi(g) dg of the
+        normalised likelihood lambda = A_out @ fts_out for each irrep in psis: the
+        blocks the Wigner-Eckart solver needs (see _fourier_block_maps).
 
         Args:
             - psis (list[IrreducibleRepresentation]): list of irreps
@@ -735,13 +1081,11 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             if psi.id in self.psi_fts:
                 full_fts = self.psi_fts[psi.id]
             else:
-                endomorphism = getattr(self, f"endomorphism_{psi.id}")
-                fts = fts_out[self.psi_inds[psi.id]].view(
-                    psi.size, psi.size // psi.sum_of_squares_constituents
-                )
-                full_fts = torch.einsum("knm, ml -> nkl", endomorphism, fts).view(
-                    endomorphism[0].shape
-                )
+                # int lambda(g) psi(g) dg, lambda = A_out @ fts_out (see _fourier_block_maps)
+                W = getattr(self, f"_block_map_{psi.id}")
+                # fp32 under autocast, as the rest of the likelihood path (benchmarks/README.md section 7)
+                with torch.autocast(device_type=fts_out.device.type, enabled=False):
+                    full_fts = (W.to(fts_out.dtype) @ fts_out[self.psi_inds[psi.id]]).view(psi.size, psi.size)
                 self.psi_fts[psi.id] = full_fts
             fts_out_list.append(full_fts)
         return fts_out_list
@@ -922,7 +1266,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # Return cashed irrepsmapping if it is already generated on the current parameter update
         elif (
             not _RECOMPUTE_FT[self]
-            and self._dev == self.fts_in.device
+            and self._dev == self._leaf().device
             and key in self.c
         ):
             c_jj = self.c[key]

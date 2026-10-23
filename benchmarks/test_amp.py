@@ -294,7 +294,9 @@ def check_net(net, batch, train_steps, chk, norms):
         chk.info(f"[{norm} normalisation] fp32 reference dtypes", str(ref["rec"]))
         for name, dtype in DTYPES.items():
             model.load_state_dict(state0)
-            scaler = GradScaler("cuda") if dtype == torch.float16 else None
+            # init_scale 2^10, not the default 2^16: the 3D net's fts_in gradients reach ~10, which
+            # times 2^16 overflows fp16 everywhere (GradScaler would skip that step and lower the scale)
+            scaler = GradScaler("cuda", init_scale=2.0 ** 10) if dtype == torch.float16 else None
             r = run_once(model, irrepmaps, x, labels, dtype, scaler)
             print(f"  -- [{norm} normalisation] autocast {name}{' + GradScaler' if scaler else ''}")
             check_run(r, ref, chk)

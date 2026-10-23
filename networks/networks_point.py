@@ -166,6 +166,7 @@ class SteerablePointNet(torch.nn.Module):
         final_radius: Optional[float] = None,
         activation: str = "gated",
         head_bn: bool = True,
+        head_norm: Optional[str] = None,
     ):
         """
         Args:
@@ -185,7 +186,12 @@ class SteerablePointNet(torch.nn.Module):
             pool: per-cloud pooling of the invariant fields, "mean" or "sum"
             final_radius: radius of the last convolution (default 1.5 x the last level's)
             activation: "gated" (exactly equivariant) or "fourier" (FourierELU, approximately)
-            head_bn: batch norm after the head's first linear layer
+            head_bn: batch norm after the head's first linear layer (superseded by ``head_norm``)
+            head_norm: normalisation of the head, which controls how far it can amplify small
+                    differences between features (such as a leak of non-equivariance): "bn"
+                    (batch norm after the first linear layer; default), "bn_noaffine" (without
+                    its learnt scale and shift), "none", or "spectral" (no batch norm; both
+                    linear layers spectrally normalised, so the head is 1-Lipschitz)
         """
         super().__init__()
         self.encoder = _PointEncoder(group, channels, levels, max_freq, act_L, n_rings, max_num_neighbors,
@@ -196,12 +202,18 @@ class SteerablePointNet(torch.nn.Module):
         self.out_type = FieldType(self.gspace, [self.gspace.trivial_repr] * final_channels)
         self.final_radius = final_radius or self.encoder.levels[-1][1] * 1.5
         self.final_conv = self.encoder.conv(self.encoder.level_types[-1], self.out_type)
+        head_norm = head_norm or ("bn" if head_bn else "none")
+        assert head_norm in ("bn", "bn_noaffine", "none", "spectral"), head_norm
+        lin = (torch.nn.utils.parametrizations.spectral_norm if head_norm == "spectral"
+               else (lambda m: m))  # noqa: E731
+        norm = {"bn": lambda: torch.nn.BatchNorm1d(128),
+                "bn_noaffine": lambda: torch.nn.BatchNorm1d(128, affine=False)}.get(head_norm, torch.nn.Identity)
         self.head = torch.nn.Sequential(
-            torch.nn.Linear(final_channels, 128),
-            torch.nn.BatchNorm1d(128) if head_bn else torch.nn.Identity(),
+            lin(torch.nn.Linear(final_channels, 128)),
+            norm(),
             torch.nn.ReLU(),
             torch.nn.Dropout(dropout),
-            torch.nn.Linear(128, n_classes),
+            lin(torch.nn.Linear(128, n_classes)),
         )
 
     def forward(self, pos: torch.Tensor, normal: Optional[torch.Tensor], batch: torch.Tensor,
