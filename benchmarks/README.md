@@ -8,6 +8,42 @@ work up next.
 All numbers below were measured on one **NVIDIA H100 (95 GB)**, PyTorch 2.5.1+cu124,
 using the venv at `/home/larsve/projects/thesis_venv`.
 
+## Recommendations for learnt equivariance (summary, 2026-10-23)
+
+What the experiments in sections 11–19 support; evidence in brackets.
+
+**Default recipe (3D point clouds):** `-g O3 --learn_eq -L 2 -L_out 4 --likelihood grid
+--eq_warmup <10–20% of the epochs> -kl 1 -kl_U 1 --nest 10 --pd -align 0`, gated non-linearities and
+head batch norm (both defaults). `--pd -align 0` costs no accuracy (five seeds, ModelNet10 aligned and
+-z: −0.04 to +0.15 points, paired p 0.28–0.81; §18). The full recipe (three seeds) matches the
+baseline's accuracy (within 0.3 points), keeps the layers nested and brings λ closer to the network
+(mean |e − f| 0.23 → 0.18 aligned, 0.26 → 0.20 on ModelNet10-z; the z preference is kept, §17).
+
+| decision | recommendation | why |
+|---|---|---|
+| non-linearity | gated | sampled FourierELU leaks; a "fixed" O(3) net learns orientations (§10) |
+| band limits | `-L 2 -L_out 4` (L_out ≥ 2 L) | at L_out 2 the used λ is not a density; L 4 runs away (§12) |
+| normalisation | `grid` for accuracy; `square` for an exactly readable λ | square matched or beat grid on 5 of 6 tasks but overfits chiral (0.70 vs ≈ 0.88); not quadrature / smoothed / sos (§13) |
+| warm-up | 10–20% of the epochs | removes most unneeded breaking (§12) |
+| KL | `-kl 1 -kl_U 1`, also with `--nest` | stronger KL pulls λ to uniform at no gain (§14); without the inter-layer KL the last layer runs away (eq < 0 on aligned ModelNet10, §17) |
+| nesting | `--nest 10` | removes regains at no cost, calibration a little better (§17) |
+| mode / alignment | `--pd -align 0` | fixes the mode exactly at no accuracy cost; the alignment loss itself makes λ break symmetry on rotation-augmented data (§18) |
+| known global symmetry | `--eq_subgroup NAME`, fixed axis | free, λ gets the task's shape (§16) |
+| symmetry only local (e.g. per digit) | no subgroup constraint | it applies to every layer (c4 on Double MNIST: 0.91 → 0.47, §19) |
+| subgroup axis unknown | do not learn it | per layer or shared, it stays near its random start (§16) |
+| λ must match the network quantitatively | `--calib 10` | r(e, f) 0.88–1.00, but 4× training time (§16) |
+| avoid | `--eq_wd`, `--class_fn`, `--head_norm none/spectral` | no gain over warm-up; head gain control costs 7–24 points (§12, §16) |
+| precision | bf16 | reproduces fp32's λ; fp16 differs through GradScaler (§8) |
+| comparisons with fixed | 16 channels | at 4 the fixed baseline is weak (§12) |
+
+**Reading λ.** Use eq(h) = 1 − TV(λ, λ(h⁻¹·)) of the likelihood the layers use (λ_layer for runs
+before the Fourier fix), not the distance from uniform. Magnitudes are relative to the network's
+gain: compare layers or datasets with the same architecture, or use the yardstick
+(`analysis/full_runs/calibration.py`). The shape (which elements break most) is more reliable than
+the size, and the layer profile barely depends on the data's augmentation. Check new runs with
+`analysis/full_runs/nesting.py` and `pd_check.py`, and new architectures with a functional
+invariance check on the GPU.
+
 ---
 
 ## 0. Fixed: `SteerableCNN3D` ignored `learn_eq=False`
@@ -30,6 +66,14 @@ re-run.
 For this log: the earlier conclusion "`cnn3d` learnable = fixed, convolution-bound"
 compared learnable against learnable. All 3D "fixed" numbers below are genuinely
 fixed (they were measured with an equivalent benchmark-side workaround before the fix).
+
+## 0b. Fixed: the layers did not use the normalised likelihood
+
+Until 2026-10-21 the Wigner-Eckart solver got the likelihood's Fourier coefficients in escnn's
+convention, which differs from the one the λ-averaged kernel needs: the layers used
+λ_layer(g) = Σ_ψ √d_ψ [ψ-part of λ](g⁻¹) (SO(2): √2 λ(g)) instead of the λ that is normalised,
+regularised and analysed. λ_layer is about twice as peaked and not non-negative. Details,
+impact on the earlier results and the fix: section 15.
 
 ## 1. Headline result
 
@@ -1020,7 +1064,9 @@ The defaults of the scripts were left unchanged so earlier runs stay reproducibl
   exp(A·`fts_in`) / mean, and check that λ_eff = A·`fts_out` (what the layers use) agrees:
   mass ≈ 1, no negative values.
 - **eq(h) = 1 − TV(λ, λ(h⁻¹·)).** This measures the degree of equivariance to an element h:
-  a layer is exactly h-equivariant iff λ(h⁻¹g) = λ(g). Report it for small and large
+  a layer is exactly h-equivariant iff λ(h⁻¹g) = λ(g), for λ the likelihood the layer uses (for
+  runs before the Fourier-convention fix that is λ_layer, not the normalised λ: section 15).
+  Report it for small and large
   rotations, mirrors and the inversion. The share of mass on the reflection half alone is
   misleading (it stays 0.5 while reflection equivariance is broken).
 - **Compare λ within one architecture.** How far λ moves depends on how cheaply the rest of
@@ -1486,6 +1532,13 @@ Can the learnt likelihood keep the rotations about one axis and break the others
 and with `square`, plus two fixed references: O(3), and the new `-g SO2z` (`rot2dOnR3`,
 rotations about z only: the ideal fixed architecture).
 
+**Correction (2026-10-21).** These runs predate the Fourier-convention fix (section 15): their
+layers used λ_layer(g) = Σ_ψ √d_ψ [ψ-part of λ](g⁻¹), not the normalised λ. The λ tables below
+are recomputed for λ_layer (`analyse.layer_coeffs`). The inversion matters for elements about
+a fixed axis, the √d scaling makes λ_layer about twice as peaked: rotations about z are kept
+much better than rotations about x / y (ModelNet10, grid: eq(z 90°) 0.94–0.95 against 0.63–0.65;
+first reported, from λ, as 0.88–0.89 against 0.84–0.86).
+
 **Analysis:** `analyse.axis_profile` and the last section of `sweep_analysis.py`:
 - eq(h) for rotations about z and about x / y;
 - eq(h) for the mirrors containing z and the xy-plane mirror;
@@ -1508,37 +1561,583 @@ layer; axis: largest eigenvalue of the axis second moment and |its direction · 
 
 | λ (min over layers) | eq(z 90°) | eq(x/y 90°) | eq(mirror ∋ z) | eq(mirror ⟂ z) | axis eigenvalue | \|axis · z\| |
 |---|---|---|---|---|---|---|
-| ModelNet10, grid | 0.88–0.89 | 0.84–0.86 | 0.83–0.84 | 0.83–0.86 | 0.38 | 0.97–0.98 |
-| ModelNet10, square | 0.75–0.77 | 0.67–0.70 | 0.63–0.68 | 0.63–0.69 | 0.41 | 0.99 |
-| ModelNet40, grid | 0.27 | 0.26 | 0.15 | 0.15 | 0.64 | 0.65 |
-| ModelNet40, square | 0.31 | 0.29 | 0.15 | 0.13 | 0.58 | 0.63 |
-| tilt, grid | 0.84–0.90 | 0.82–0.84 | 0.81–0.84 | 0.79–0.86 | 0.39–0.42 | 0.93–0.99 |
-| tilt, square | 0.74–0.78 | 0.69–0.70 | 0.66–0.68 | 0.65–0.69 | 0.40–0.41 | 0.96–0.99 |
+| ModelNet10, grid | 0.94–0.95 | 0.63–0.65 | 0.68–0.71 | 0.67–0.69 | 0.41 | 0.98 |
+| ModelNet10, square | 0.62 | 0.23–0.28 | 0.23–0.31 | 0.20–0.27 | 0.43–0.44 | 0.99 |
+| ModelNet40, grid | < 0 | < 0 | < 0 | < 0 | 0.69 | 0.62 |
+| ModelNet40, square | < 0 | < 0 | < 0 | < 0 | 0.62 | 0.63 |
+| tilt, grid | 0.83 | 0.62–0.63 | 0.61–0.75 | 0.61 | 0.43–0.49 | 0.93–0.99 |
+| tilt, square | 0.52–0.53 | 0.29–0.34 | 0.24–0.32 | 0.23–0.27 | 0.43–0.44 | 0.96–0.98 |
+
+(λ_layer is signed. ModelNet40's is so peaked and negative that 1 − TV of the signed
+difference drops below 0.)
 
 - **As a function, the learnable network finds the right symmetry.** It matches the ideal fixed
   SO2z network on every task: robust to rotations about z, failing under tilts (SO(3) test at
   the SO2z level), and far above fixed O(3), which cannot use the upright orientation.
-- **λ gets the direction right, but not the shape.**
+- **λ gets the direction right, and partly the shape.**
   - *Direction:* on ModelNet10 and the tilt task the preferred rotation axis is z in every seed
     and both normalisations (|axis · z| 0.93–0.99). Unlike the arbitrary axis on SO(3)-augmented
     data, this axis means something.
-  - *Shape:* λ is only weakly concentrated on that axis (eigenvalue 0.38–0.42; 1 would be a pure
-    SO(2)_z ridge). Rotations about z stay only somewhat more equivariant than rotations about x
-    / y (grid: 0.88–0.89 against 0.84–0.86 on ModelNet10).
+  - *Shape:* rotations about z are kept much better than rotations about x / y (ModelNet10:
+    grid 0.94–0.95 against 0.63–0.65; square 0.62 against 0.23–0.28). The axis eigenvalue
+    stays low (0.41–0.49; it weights all large rotations, and a λ invariant under rotations
+    about z need not concentrate its mass on them).
   - *Mirrors:* the mirrors containing z are as broken as the xy-plane mirror, although the tilt
     task is symmetric under them.
-  - *Why:* λ breaks the z rotations as well, only less, and the network then learns the z
-    invariance from the rotated training data. That is the same unneeded breaking as on
-    SO(3)-augmented data, limited here but not removed by the warm-up.
-- **ModelNet40 breaks almost everything** (eq down to 0.13–0.31, axis not aligned with z: 0.63–0.65)
+  - *Why not exact:* λ (square, and grid on tilt) breaks the z rotations as well, only less,
+    and the network then learns the z invariance from the rotated training data: the same
+    unneeded breaking as on SO(3)-augmented data, limited here but not removed by the warm-up.
+- **Functional check: invariant to rotations about z, as intended.**
+
+  | model | accuracy aligned / z-rot / SO(3)-rot | orientation share of the logits: SO(3) / about z | feature error, rotations about z (first → last layer) |
+  |---|---|---|---|
+  | ModelNet10, fixed O(3) | 0.69 / 0.69 / 0.69 | 0 / 0 | 0 |
+  | ModelNet10, fixed SO2z | 0.90 / 0.90 / 0.22 | 0.76 / 0 | 0 |
+  | ModelNet10, learnable grid | 0.88–0.90 / 0.88–0.90 / 0.23–0.24 | 0.72–0.73 / 0.000–0.001 | 0.03–0.05 → 0.06–0.07 |
+  | ModelNet10, learnable square | 0.88 / 0.88–0.89 / 0.23–0.24 | 0.72–0.75 / 0.005 | 0.16–0.20 → 0.32 |
+  | ModelNet40, learnable grid / square | 0.85–0.86 / 0.84–0.85 / 0.21 | 0.59 / 0.02–0.03 | 2.7–3.0 → 0.62–0.65 |
+  | tilt, fixed SO2z | 0.99 / 0.99 / 0.37 | 0.88 / 0 | 0 |
+  | tilt, learnable grid / square | 0.99–1.00 / 1.00 / 0.34–0.37 | 0.86–0.88 / 0.004–0.010 | 0.20–0.47 → 0.40–0.62 |
+
+  - *Under general rotations* 59–88% of the output variance depends on the orientation, like
+    the ideal SO2z network.
+  - *Under rotations about z* it is 0–3%, and z-rotated accuracy equals aligned accuracy. The
+    network has the capacity to break only the rotations about one axis, and does.
+  - *Where the invariance comes from depends on the case:*
+    - with `grid` on ModelNet10 the features are already nearly equivariant to rotations about
+      z (error 0.03–0.07), so λ's mild z preference does part of the work;
+    - with `square`, on tilt and especially on ModelNet40, the features change more under
+      rotations about z and the invariance is assembled further on, by the weights and the
+      head, learnt from the rotated training data.
+  - *Conclusion:* as a function the learnable network finds exactly the SO(2)_z symmetry. The
+    learnt likelihood shows it clearly with grid on ModelNet10, partly elsewhere.
+- **ModelNet40 breaks almost everything** (eq of λ_layer below 0, axis not aligned with z: 0.62–0.63)
   and still reaches the SO2z accuracy on z-rotated clouds: there the invariance comes from the
   weights, not from λ.
-- **`square` relaxes more than `grid`** (as on the other tasks) with the same direction, and
-  shows the z preference a little more clearly (gap between z and x / y rotations 0.07–0.09
-  against 0.02–0.04).
+- **`square` relaxes more than `grid`** (as on the other tasks) with the same direction; both
+  keep z rotations about 0.2–0.4 better than x / y rotations.
+
+**Two regularisation tests** (kept separate; both `-L 2 -L_out 4 --eq_warmup 10`, two seeds;
+"gap" = eq(z 90°) − eq(x/y 90°), min over layers; eq of λ_layer, as above):
+
+*1. Stronger KL* (`--likelihood square`, `-kl` = `-kl_U` = 1 / 3 / 10, head batch norm on):
+
+| | KL 1 | KL 3 | KL 10 |
+|---|---|---|---|
+| ModelNet10 z-trained: accuracy aligned / z-rot | 0.87–0.90 / 0.89–0.91 | 0.88–0.89 / 0.89 | 0.88–0.89 / 0.89 |
+| eq(z 90°) / eq(x/y 90°) | 0.62 / 0.23–0.28 | 0.76 / 0.51 | 0.88–0.89 / 0.72–0.73 |
+| gap / axis eigenvalue | +0.21–0.24 / 0.43–0.44 | +0.13–0.14 / 0.40 | +0.08 / 0.38–0.39 |
+| tilt: accuracy / gap | 0.99 / +0.11–0.16 | 0.99 / +0.08 | 0.99 / +0.04 |
+
+- *λ moves back towards uniform in every direction at once.* The pattern stays (preferred
+  axis z, |axis · z| 0.95–1.00), only smaller.
+- *No accuracy cost:* most of λ's deviation at KL 1 is not needed for the task, and the
+  network reaches the same function from a λ much closer to uniform (the amplification of
+  section 12).
+
+*2. No head batch norm* (`--no_head_bn`, KL 1):
+
+| ModelNet10 z-trained | with head BN | without |
+|---|---|---|
+| grid: accuracy aligned / z-rot | 0.88–0.90 / 0.89–0.90 | 0.83–0.85 / 0.85 |
+| grid: eq(z 90°) / eq(x/y 90°) | 0.94–0.95 / 0.63–0.65 | −0.08–0.59 / −0.11–0.12 |
+| grid: axis eigenvalue / \|axis · z\| | 0.41 / 0.98 | 0.54–0.64 / 0.78–0.96 |
+| square: accuracy aligned / z-rot | 0.87–0.90 / 0.89–0.91 | 0.84–0.85 / 0.84–0.87 |
+| square: eq(z 90°) / eq(x/y 90°) | 0.62 / 0.23–0.28 | 0.29–0.40 / −0.08–−0.01 |
+
+- *Without the head's free gain, λ has to do more of the work on ModelNet10.* It breaks much
+  more and concentrates more on one axis (eigenvalue up to 0.64; gap up to +0.29 in one grid
+  seed).
+- *But it gets messier:* rotations about z break too, the axis direction is less consistent
+  (|axis · z| 0.76 in one seed), and accuracy drops about 4 points at a higher training loss
+  (0.23–0.27 against 0.10).
+- *Tilt is unaffected*, probably because the task is easy enough that the head's gain does not
+  matter.
+
+*Conclusion.*
+- *Shape:* λ's shape is robust: rotations about z are clearly preferred (with grid on
+  ModelNet10 almost exactly kept), but λ is not a clean subgroup.
+- *Magnitude:* set by the regularisation and the network's gain.
+- *What would help:* neither change rewards a λ that is constant along a subgroup. Section 16
+  adds that as a configuration (`--eq_subgroup`), with a fixed or a learnt axis.
 - **What would sharpen the subgroup structure:**
   - a stronger regulariser against breaking that the data does not need (KL weight, a longer
     warm-up);
   - a prior favouring λ that is constant along a subgroup;
-  - a larger band limit (`L_out`), so a ridge along SO(2)_z can be represented more sharply
-    than at L 2.
+  - *not* a larger `L` or `L_out` on its own. A layer only uses the components of λ for the
+    irreps in its kernels' tensor products. With fields up to l = 1 (`act_L` 1) and filters up
+    to frequency 2 (`--max_freq` 2) that is l ≤ 3: measured on the fused basis maps, the
+    components l = 4–8 have exactly zero effect.
+    - *This explains two earlier observations:* `L_out 4` helped over `L_out 2` (it adds
+      l = 3), and `L_out 6` did not.
+    - *Also:* the subgroup structure itself does not need a large `L`. Logits c·R_zz(g) (degree
+      1) concentrate on the rotations about z as c grows.
+    - *What would help:* higher field or filter frequencies (`act_L`, `--max_freq`), so the
+      layers can use a sharper λ, at a higher cost.
+
+## 15. The Fourier convention of the likelihood (fixed 2026-10-21)
+
+### The bug
+
+The likelihood is λ(g) = A(g) · f, with A the sampling matrix of `fouriernonliniearity._build_kernel`
+/ `InvFourier` / `sampling_matrix_so3`. That code is copied from escnn's `FourierPointwise`, so
+it uses escnn's Fourier convention, λ(g) = Σ_ψ √d_ψ tr(F_ψ ψ(g)), that is
+F_ψ = √d_ψ ∫ λ(g) ψ(g)ᵀ dg. The normalisation (softmax / square), the KL, the alignment loss and
+all analysis use this λ.
+
+The Wigner-Eckart solution of the λ-averaged kernel needs λ̂(ψ) = ∫ λ(g) ψ(g) dg. The irrep
+mapping, `IrrepsMapFourierBLact.get_fourier_transforms` / `forward`, handed the blocks F_ψ over as
+they are (expanded with the endomorphism basis): no transpose, no 1/√d. So the layers integrated
+against a different function,
+
+  λ_layer(g) = Σ_ψ √d_ψ [ψ-part of λ](g⁻¹)     (SO(2): √2 λ(g), no inversion).
+
+**Found** while adding the subgroup constraint: with a λ invariant under left translates by the
+rotations about z the layers were not z-equivariant, with a right-invariant one they were. **Verified**
+on the mapping matrices themselves: c^{jJ} = E_g[λ_layer(g) (j ⊗ J)(g)] CB (relative error 0.03 for
+SO(3) / O(2), 0.06 for O(3), Monte Carlo; every other candidate ≥ 0.3). It has been in the code
+since the initial commit (e27c5ef).
+
+**Fix.** `get_fourier_transforms` now hands the solver ∫ λ(g) ψ(g) dg exactly:
+`_fourier_block_maps` in `irreps_mapping.py` measures, per irrep, the linear map from λ's
+coefficients to that block. λ's ψ-part is K vec(ψ(g)) for a constant K (least squares on random
+elements; the relation is exact), and ∫ vec(ψ) vec(ψ)ᵀ dg is the projector onto ψ's commutant
+(its endomorphism basis). This holds for every group type, including complex SO(2) irreps and
+finite groups. It is the only version: the layers now use λ itself and are h-equivariant iff
+λ(h⁻¹g) = λ(g). The fused maps are measured from this code and inherit the fix.
+
+**Tests.**
+- `benchmarks/test_fourier_convention.py`: c^{jJ} = E_g[λ (j ⊗ J)] CB for C8, D4, SO(2) and O(2)
+  (exact sums, error 3e-8), and SO(3) and O(3) (Monte Carlo, error 0.02 / 0.04).
+- `test_subgroup.py` (section 16).
+- The existing suites pass: `test_fused_equivalence`, `test_likelihood`, `test_pointconv`,
+  `test_network_equivalence`, `test_normalisation`.
+- `test_numerics` goldens were regenerated from the fixed code (the old ones encode the old
+  convention; a copy is in `analysis/debug/goldens_old_convention.pt`).
+- `test_amp` now starts the GradScaler at 2¹⁰: the 3D net's `fts_in` gradients reach ~10, and
+  times the default 2¹⁶ that overflows fp16 everywhere. GradScaler would skip that step; at 2⁸
+  the gradients match fp32.
+
+### Impact on the earlier results
+
+Every run before the fix (sections 8 and 10–14, the MedMNIST runs, and the paper's code)
+trained layers on λ_layer. Their accuracies and the functional checks are unaffected: they
+measure the network. Statements about λ need reading as statements about the normalised λ,
+which is not what the layers used.
+
+- **Regulariser and normalisation.** The KL, the warm-up, the weight decay and the
+  normalisation acted on λ. Squaring (`square`, `sos`) made λ non-negative, not λ_layer.
+- **How much λ_layer differs** (min over layers, from `sweep_analysis.py`, whose tables now
+  carry λ_layer columns "u"):
+
+  | run | eq(rot 90°): λ → λ_layer | max λ(e): λ → λ_layer | min λ_layer |
+  |---|---|---|---|
+  | ModelNet10 aligned, grid, warm-up | 0.82–0.85 → 0.62–0.68 | 5.0–7.4 → 10.0–15.2 | −0.31 to −0.04 |
+  | ModelNet10 aligned, square | 0.70–0.72 → 0.34–0.37 | 9.3–10.0 → 20.9–22.6 | −1.1 |
+  | ModelNet10 SO(3)-augmented, grid, warm-up | 0.84–0.89 → 0.64–0.75 | 1.8–2.4 → 2.9–4.3 | +0.07 to +0.11 |
+  | ModelNet10 SO(3)-augmented, no warm-up | 0.36–0.46 → < 0 | 16–25 → 33–53 | −9 to −4 |
+  | chiral, grid | 0.86–0.90 → 0.70–0.77 | 2.9–5.8 → 5.4–11.8 | −0.01 to +0.19 |
+  | QM9, grid, warm-up | 0.89 → 0.75 | 3.8 → 7.4 | +0.19 |
+  | ModelNet40 / ShapeNet, all normalisations | 0.1–0.63 → mostly < 0.3, often < 0 | | down to −35 (ShapeNet `quadrature` −103) |
+  | 2D MedMNIST (O(2): √2, inverted) | 0.67–0.99 → 0.53–0.99 | 1.0–3.2 → 1.0–3.9 | ≥ +0.22 |
+
+  (eq of a signed λ_layer is 1 − TV of the signed difference, and goes below 0 when λ_layer is
+  strongly negative.)
+- **Consequences for the conclusions.**
+  - *Amplification (section 12).* "λ is barely broken but the network is strongly
+    non-equivariant" was partly this: the layers broke equivariance about twice as much as λ
+    showed.
+  - *Comparisons within a table hold.* The ordering of variants (weight decay, warm-up, KL
+    weight, normalisation) is the same for λ and λ_layer.
+  - *Fine structure is exaggerated.* λ_layer's high-l components are amplified (×√3 at l = 1,
+    ×√5 at l = 2, ×√7 at l = 3), so the layers saw sharper, signed functions. The large-L runs
+    (`L4Lo4`) and the peaked runs without warm-up have λ_layer far from any density.
+  - *Axis-specific results (section 14).* Rotations about z were kept much better than λ
+    showed (left versus right translates: the inversion); section 14's tables are recomputed
+    for λ_layer.
+  - *2D.* The scaling is only √2 (O(2) also inverted), so the 2D numbers move less (eq(rot 90°)
+    down by up to 0.14).
+- **Analysis of old runs.** `irreps_mapping.legacy_layer_coefficients` converts an old run's
+  `fts_out` into the coefficients of its λ_layer (exact: f' = W⁺ vec(old block)).
+  `analyse.layer_coeffs` / `layer_profile`, `analyse_2d.layer_coeffs`, the "u" columns of
+  `sweep_analysis.py`, `axis_profile` and the report's viewer ("used by the layers") use it for
+  runs whose saved likelihoods lack `fourier="fixed"`. `util.save_run_stats` writes that key
+  from now on.
+- **New runs.** Every run after the fix (section 16 onwards) uses the corrected convention.
+  Runs started before it are in `runs/superseded/old_fourier_convention/`.
+
+## 16. Making λ match what the network does: gain control, a subgroup constraint, self-calibration
+
+Three ways to bring the learnt likelihood closer to the network's actual degree of equivariance,
+tested separately. All runs use the fixed Fourier convention (section 15), `-g O3 --learn_eq -L 2
+-L_out 4 --eq_warmup 10`, two seeds, and both `grid` and `square`. Tasks:
+- `synthetic_tilt` (label invariant under the cylinder group of the z axis);
+- `synthetic_orient_nuisance` (label invariant under D2h, the symmetries of the coordinate axes);
+- `synthetic_chiral` (label invariant under SO(3), flipped by reflections);
+- ModelNet10 trained with rotations about z (no exact ground truth).
+
+Runs are `runs/cal_<task>_<likelihood>_<variant>_s<seed>`, submitted with
+`experiments/slurm/train_many.sh` (four runs per GPU) from the lists in `analysis/lists/`.
+
+### Yardstick (`analysis/full_runs/calibration.py`, `analysis/cal_summary.txt`)
+
+For 64 fixed elements h of O(3): rotations by 30–180° about z, x, y and 12 random axes, 12
+mirrors, and the inversion. Three profiles over these elements:
+- e(h): the likelihoods' view, the product over layers of eq_l(h) (the λ the layers use).
+- f(h): the network's, measured as 1 − TV between the predictive distributions on x and h·x,
+  over 256 test clouds.
+- g(h): the task's, the probability that h keeps the label, from the generator.
+
+Metrics:
+- shape: Pearson r(e, g), r(f, g), r(e, f);
+- magnitude: mean |e − f| and the ratio (1 − mean e) / (1 − mean f), where 1 means λ deviates
+  from equivariance exactly as much as the network does, and < 1 means λ understates it;
+- gap: eq(z 90°) − eq(x/y 90°), for e and for f.
+
+Values below are means over the two seeds, grid / square.
+
+| variant | tilt r(e,g) | orient r(e,g) | chiral r(e,g) | ModelNet10-z r(e,f) | r(e,f) range | ratio range | accuracy |
+|---|---|---|---|---|---|---|---|
+| baseline (head BN) | 0.37 / 0.30 | 0.27 / 0.49 | 0.30 / 0.48 | 0.75 / 0.57 | 0.36–0.79 | 0.41–2.18 | chiral square 0.70 |
+| head BN without scale/shift | 0.41 / 0.30 | 0.29 / 0.49 | 0.24 / 0.52 | 0.73 / 0.56 | 0.29–0.82 | 0.39–1.76 | = baseline |
+| no head BN | 0.33 / 0.23 | 0.14 / 0.48 | 0.33 / 0.45 | 0.57 / 0.58 | 0.38–0.86 | 0.81–1.87 | ModelNet10 −7 pts, chiral −13 / −8 pts |
+| spectral-norm head, no BN | 0.39 / 0.26 | 0.38 / 0.43 | 0.48 / 0.34 | 0.56 / 0.57 | 0.54–0.80 | 1.36–2.48 | ModelNet10 −24 pts, chiral −16 pts |
+| subgroup, true axis | **0.92 / 0.92** | **0.85 / 0.82** | **1.00 / 1.00** | 0.75 / 0.71 | 0.71–1.00 | 0.14–1.09 | chiral 0.97 / 0.96; others = baseline |
+| subgroup, learnt axis | 0.64 / 0.52 | 0.86 / 0.74 | – | 0.45 / 0.37 | 0.37–0.88 | 0.37–1.04 | tilt −1 pt, ModelNet10 −0.5 to −1 pt |
+| calibration loss, weight 1 | 0.56 / 0.48 | 0.40 / 0.51 | 0.67 / 0.51 | 0.78 / 0.73 | 0.57–0.79 | 0.93–2.67 | chiral square 0.91 |
+| calibration loss, weight 10 | **0.75 / 0.75** | 0.40 / 0.43 | **0.92 / 0.99** | **0.91 / 0.93** | **0.88–1.00** | **0.97–1.36** | chiral square 0.92; others = baseline |
+
+Other accuracies: tilt 0.98–0.99, orient 1.00, ModelNet10-z 0.88–0.89 (z-rotated) for every
+variant except those flagged. The network's own shape r(f, g) is 0.84–0.90 (tilt), 0.70–0.73
+(orient) and 0.89–1.00 (chiral) at baseline; with the true subgroup it rises to 0.96–1.00.
+
+**1. Gain control (`--head_norm`) does not calibrate λ.**
+- *No effect:* `bn_noaffine` behaves exactly like batch norm. Removing the learnt scale is not
+  what matters.
+- *Without batch norm, or with a 1-Lipschitz (spectral) head:* λ breaks more (ratio up to 2.5,
+  overshooting the network), but not in the right places (r(e, g) unchanged or lower), and
+  accuracy drops (ModelNet10 −7 / −24 points, chiral −8 to −16).
+- *Conclusion:* the head's gain changes how far λ moves, not where. It is not the reason λ's
+  shape is wrong.
+
+**2. A subgroup constraint (`--eq_subgroup`) gives the right shape, when the subgroup is known.**
+- *Shape:* with the task's true subgroup and a fixed axis, λ has the task's shape (r(e, g)
+  0.82–1.00).
+- *Network:* the network's own invariance profile improves too (r(f, g) 0.96–1.00).
+- *Accuracy* is unchanged, or better on chiral (square 0.70 → 0.96: square's chiral failure,
+  section 13, disappears once λ cannot break rotations).
+- *Magnitude:* λ understates the network's breaking (ratio 0.14–0.56 on tilt and chiral). λ
+  only breaks within the allowed directions, and the network amplifies that (section 12).
+- *ModelNet10-z (SO(2) about z):* no gain in r(e, f); λ was already z-preferring (section 14).
+- *Learnt axis: does not work in this form.* The axes moved only 0–30° from their random
+  initialisation in every run. On tilt and ModelNet10, λ then ends up invariant under a
+  random-axis subgroup (gap ≈ 0). On orient the learnt-axis variant scored like the fixed one
+  (r(e, g) 0.86 / 0.74), although its frames also stayed near their random start; why is
+  unclear.
+  - The axis gradient vanishes while λ is uniform, and by the time λ has structure it is
+    adapted to the initial axis.
+  - It is also 2.7× slower per epoch (the projector's matrix exponential is recomputed on
+    every access to `fts_in`).
+  - Possible fixes: initialise the axis from an unconstrained warm-up run's preferred axis,
+    give it its own learning rate, or share one axis across layers.
+
+**3. Self-calibration (`--calib`) makes λ describe the network, at 4× the training time.**
+- *Fit:* with weight 10, λ's network-level profile matches the measured one (r(e, f)
+  0.88–1.00, mean |e − f| 0.03–0.17, ratio 0.97–1.36), with no accuracy cost.
+- *Square on chiral:* it is rescued as well (0.70 → 0.92).
+- *Task shape:* because the network itself has roughly the right invariance, λ's agreement with
+  the task follows (r(e, g) 0.75 on tilt, 0.92–0.99 on chiral). On orient it stays at
+  0.40–0.43: there the network's own profile is only r(f, g) 0.66–0.70.
+- *z preference:* the gap in λ rises to 0.47–0.64 (network 0.70–0.76), against 0.18–0.41
+  without the loss.
+- *Weight 1* is halfway.
+- *Cost:* three extra forward passes per step (reference plus two random elements, eval mode),
+  so 49 s instead of 12 s per epoch. It also changes what λ means: λ is then fitted to the
+  network instead of being an independent description of it.
+
+**Recommendation.**
+- To make λ readable: use `--calib 10` when the extra training time is affordable.
+- When the symmetry to keep is known: use `--eq_subgroup` with a fixed axis. It is free, and
+  makes the remaining breaking exactly confined to it.
+- Do not use head gain control.
+
+**Code.**
+- `irreps_mapping.SUBGROUP` / `SubgroupProjection` and `util.EQ_SUBGROUPS` /
+  `configure_likelihood` (test `benchmarks/test_subgroup.py`).
+- `networks_point.SteerablePointNet(head_norm=...)`.
+- `util.get_calibration_loss`, `functional_agreement`, `lambda_equivariance` (checked against a
+  direct translate computation).
+- `analysis/full_runs/calibration.py`, `analysis/run_calibration.sh`.
+
+### Follow-up: one learnt axis for the whole network (`--eq_axis shared`)
+
+The per-layer learnt axis failed because each axis stayed near its random start. Sharing one
+axis between all layers (`_SHARED_AXES`, keyed by network) gives it the gradient of every layer.
+Same setup as above, grid and square, two seeds (`cal_<task>_<lik>_sg<sub>S_s<seed>`):
+
+| task (subgroup) | fixed z axis: accuracy / r(e, g) | shared learnt axis: accuracy / r(e, g) | learnt axis: angle to z / to its start |
+|---|---|---|---|
+| tilt (cylinder) | 0.98 / 0.92 | **0.72** / 0.22 | 90° / 17–22° |
+| orient (D2h) | 1.00 / 0.85 | 0.98–1.00 / 0.59–0.69 | 61–88° / 7–33° |
+| ModelNet10-z (SO(2)) | 0.88 / gap_e +0.48 | **0.81–0.84** / gap_e −0.13 | 71–79° / 3–9° |
+
+- The axis is shared as intended (identical in every layer), but it barely moves: 3–33° from a
+  start 69–73° away from z. Sharing does not fix the weak axis gradient.
+- On tilt it settles at exactly 90° from z, a local optimum: a horizontal axis keeps a few
+  elements that are compatible with the elevation classes (the 180° rotation about it, the
+  mirror ⟂ z), but not its rotations. The layers are then forced into a wrong symmetry and
+  accuracy falls from 0.98 to 0.72.
+- **A learnt subgroup axis is not usable by gradient descent from a random start**, per layer or
+  shared. Use a fixed axis when the symmetry is known; learning it would need a search over
+  candidate axes or an initialisation from the data's principal axis.
+
+## 17. Nesting: a layer cannot use symmetry an earlier layer broke
+
+Once layer l breaks an element h, its output no longer transforms under h, so h-equivariance of
+layer l+1 buys no network-level equivariance; it only constrains the kernels. The meaningful
+configuration is nested, Sym(λ_{l+1}) ⊆ Sym(λ_l), in the soft version eq_{l+1}(h) ≤ eq_l(h) for
+every h. (The network as a whole can still become h-invariant after a broken layer, through what
+the weights learn, but not through λ_{l+1}. With skip connections a regain can be legitimate.)
+
+**The KL term does not enforce it.** It is KL(λ_l ‖ λ_{l−1}) with λ_{l−1} detached, the direction in
+which narrowing is cheap and broadening expensive. But it constrains where λ_l puts mass, not its
+symmetry, and band-limited softmax likelihoods have no zeros, so broadening is cheap too. Through
+Pinsker it bounds |eq_l(h) − eq_{l−1}(h)| ≤ 2√(KL/2), in both directions alike.
+
+**Check** (`analysis/full_runs/nesting.py`, `analysis/nesting.txt`): per run, over consecutive
+layers and 64 elements (35 for O(2)), D = eq_{l+1}(h) − eq_l(h) of the likelihood the layers use.
+`viol` = Σ max(0, D) / Σ |D| (0 = nested), `max+` = the largest regain. Over ~340 learnt runs the
+median `viol` is 0.00–0.07 per family, but a regain above 0.05 occurs in 61% of ModelNet10-z runs,
+41% of ModelNet10, 38% of MedMNIST2D, 17–27% of the synthetic calibration tasks, and 17% of Double
+MNIST (which has the strongest KL weight, 3). Regains sit mostly in the last layer pair, at 180°
+rotations, mirrors and the inversion; they are largest where λ can drift (warm-up, augmentation).
+
+**The nesting loss** (`--nest W`, `util.get_nesting_loss`): for k random elements per step
+(`--nest_k`, default 4), mean over layer pairs of mean_h max(0, eq_l(h) − sg[eq_{l−1}(h)]).
+Breaking more is free; the gradient reaches the later layer only. Layers pair by `layer_id` as in
+`get_kl_loss`. O(3)/SO(3).
+- *Cost.* Computing the translation matrices ρ(h) on the CPU for every layer and step made
+  training 2.4× slower (12.5 vs 5.1 s per epoch). Now they are computed once per band limit, and
+  `--nest` draws its elements from a fixed bank of 256 (`util.ElementBank`) whose matrices stay on
+  the GPU (~110 MB): 5.6 vs 5.2 s per epoch on an A100. `lambda_equivariance` (`--calib`) shares
+  the per-band computation.
+- *The hinge alone has a trivial minimum* (break everything). With Adam and nothing pulling back,
+  a later layer overshoots to eq ≈ −1.6 in the toy test; with an opposing force (task, KL) it
+  stops at the boundary. Watch for over-breaking if the KL is removed and `--nest` is large.
+
+**Results** (`-g O3 --learn_eq -L 2 -L_out 4 --eq_warmup 10`, grid, two seeds; yardstick of
+section 16):
+
+| run | viol | max+ | accuracy | ratio | mean \|e − f\| |
+|---|---|---|---|---|---|
+| ModelNet10 aligned, baseline | 0.27–0.32 | +0.04 | 0.92 | 0.66 | 0.23 |
+| … `--nest 1` | 0.01–0.02 | +0.012–0.018 | 0.92 | 0.72 | 0.20 |
+| … `--nest 10` | 0.00 | +0.007 | 0.91 | 0.73 | 0.20 |
+| ModelNet10-z, baseline | 0.35–0.46 | +0.05–0.08 | 0.88 | 0.68 | 0.26 |
+| … `--nest 1` | 0.02 | +0.013–0.029 | 0.87 | 0.75 | 0.23 |
+| … `--nest 10` | 0.00 | +0.001–0.003 | 0.87 | 0.74 | 0.23 |
+| … `--nest 10 -kl 0` | 0.00–0.01 | +0.006–0.012 | 0.87 | **0.89** | **0.20** |
+
+- The regains disappear, at no accuracy cost (last-5-epoch means within ±0.005; the
+  best-epoch accuracy of ModelNet10-z is about 1 point lower).
+- The last layer breaks a bit more (eq 0.88–0.89 → 0.82–0.86): later layers can only keep what
+  earlier ones kept.
+- Calibration improves somewhat: λ understated the network's breaking (ratio 0.66–0.68), less so
+  with nesting (0.72–0.75), and with nesting instead of the inter-layer KL 0.89. The shape match
+  r(e, f) ≈ 0.75 and the z-vs-x/y gap are unchanged.
+- Nesting does **not** replace the inter-layer KL. With `-kl 0` ModelNet10-z looked best (ratio
+  0.89), but in the full recipe (below) aligned ModelNet10 ran away: the hinge allows unlimited
+  breaking, `-kl_U` restrains only the first layer, and the last layer's λ became so peaked that its
+  band-limited version rings negative (eq −0.17 to −0.63; r(e, f) 0.11).
+
+**The full recipe** (`--nest 10 --pd -align 0 -kl_U 1`, three seeds, `cal_<mn10|mn10z>_grid_rec_kl<1|0>`):
+
+| family | variant | accuracy best / last-5 | last layer eq | viol | r(e, f) | mean \|e − f\| | ratio | gap_e |
+|---|---|---|---|---|---|---|---|---|
+| ModelNet10 | baseline (5 seeds) | 0.925 / 0.915 | 0.88 | 0.27–0.32 | 0.74 | 0.23 | 0.66 | – |
+| | recipe, `-kl 1` | 0.924 / 0.912 | 0.79–0.83 | 0.00 | 0.71 | 0.18 | 0.78 | – |
+| | recipe, `-kl 0` | 0.928 / 0.918 | −0.17 to −0.63 | 0.00 | 0.11 | 0.46 | 1.74 | – |
+| ModelNet10-z | baseline (5 seeds) | 0.894 / 0.883 | 0.89 | 0.35–0.46 | 0.75 | 0.26 | 0.68 | 0.41 |
+| | recipe, `-kl 1` | 0.892 / 0.885 | 0.76–0.84 | 0.02–0.08 | 0.66 | 0.20 | 0.88 | 0.41 |
+| | recipe, `-kl 0` | 0.896 / 0.884 | 0.73–0.77 | 0.01–0.03 | 0.67 | 0.17 | 1.03 | 0.41 |
+
+Accuracy equal throughout (`-kl 0` vs `-kl 1`: paired p 0.17–0.48). With `-kl 1` the layers are
+nested, λ is closer to the network than at baseline, and the z preference that `--pd` alone weakened
+(gap 0.25–0.28, §18) is back at 0.41.
+
+Test: `benchmarks/test_nesting.py` (eq = 1 for uniform λ; the loss is 0 when later layers break
+more and positive for a regain; gradient to the later layer only; the element bank gives the same
+eq as the elements themselves; with a pull towards uniform the later layer regains 0.40–0.46
+without the loss and ≤ 0.03 with it, staying at the boundary).
+
+## 18. Where λ's mode sits: the alignment loss as gauge fixing, and positive-definite likelihoods
+
+**Why the alignment loss is needed.** With the fixed convention a layer's mapping is
+c = E_g[λ(g) (j⊗J)(g)]·CB. A translated likelihood λ'(g) = λ(g₀⁻¹g) gives c' = (j⊗J)(g₀)·c, which
+through the Clebsch–Gordan equivariance conjugates the kernel: the layer becomes g₀ ∘ layer ∘ g₀⁻¹.
+If every λ is translated by the same g₀ the network telescopes (non-linearities and batch norms are
+equivariant) to N' = g₀ ∘ N ∘ g₀⁻¹, the same network in a rotated input frame. So:
+- the task cannot pin the mode: with rotation-augmented data it is exactly indifferent to g₀, and
+  otherwise only the input frame changes;
+- reading λ needs e as the reference: with a shifted mode eq(h) becomes eq(g₀⁻¹hg₀);
+- the regularisers between layers (KL, nesting) compare likelihoods in one frame; layers with
+  different modes break that.
+The alignment loss fixes this gauge softly (λ(e) pushed to the maximum).
+
+**Confirmed in training.** ModelNet10 trained SO(3)-augmented (`--rot_train so3`, the exact gauge
+case), without the alignment loss (`-align 0`): λ's mode drifts to 0.95–1.63 (offset of the maximum
+from λ(e), relative to max − mean) in both seeds, against 0.00–0.08 with it.
+
+**Positive-definite likelihoods.** A function f(g) = Σ_ψ d_ψ tr(F_ψ ψ(g)) with every block F_ψ
+symmetric PSD is positive definite (Bochner). Then f(g) ≤ f(e) (the gauge fixed exactly),
+f(g⁻¹) = f(g) (harmless: eq(h) = eq(h⁻¹) anyway), and Krein's inequality
+|f(h⁻¹g) − f(g)|² ≤ 2 f(e)(f(e) − f(h)) holds: a value near the peak at h means the layer is nearly
+h-equivariant. The plain parametrisation allows a bump at h without h-invariance; this one does not.
+exp and squares of positive-definite functions are positive definite, so the likelihood the layer
+uses is too (exactly for `square`; up to the grid fit for the softmax normalisations).
+
+**How positive definite are learnt likelihoods?** (`analysis/full_runs/pd_check.py`,
+`analysis/pd_check.txt`: the share of each layer's Fourier energy outside the PSD cone, and the mode
+offset.) For grid and square the likelihood the layers use is close to positive definite (median
+share 0.000–0.026, 90th percentile ≤ 0.07) and its mode is at e in 90–100% of runs. The exceptions
+are the SO(3)-augmented ModelNet runs (pre-fix; mode 0.07–0.28 off, regains up to 1.5), peaked
+QM9/ModelNet40 runs, and the prototype normalisations (sos, quadrature, smoothed: up to 0.47).
+Correlation with the regains of section 17: Spearman ρ 0.23–0.31; with calibration weak.
+
+**Implementation (`--pd`, `irreps_mapping.POSITIVE_DEFINITE`, `PSDProjection`).** `fts_in` stays a
+free parameter; at every refresh (once after each update, before use) each block M = ∫fψ (the exact
+block maps of `_fourier_block_maps`) is replaced by its nearest symmetric PSD matrix and mapped
+back. For grid / quadrature / smoothed the logits are constrained (nontrivial irreps; the softmax
+ignores the constant), for square f itself. Uniform λ is in the cone, so training starts exactly
+equivariant. Not with `sos` or `--eq_subgroup`.
+- *A first version factorised the blocks as B Bᵀ and failed:* at the uniform start B = 0 is a
+  saddle (the gradient vanishes with B); blocks that shrank once never regrew under Adam, so almost
+  every block collapsed to 0, the likelihoods stayed near uniform (eq 0.96–0.97) and the networks
+  behaved as if fully O(3)-equivariant (aligned ModelNet10 0.92 → 0.76). The unconstrained runs show
+  that nearly positive-definite λ work, so this was optimisation, not representation. Those runs are
+  in `runs/superseded/pd_factorised/`.
+- *Limit of the projection:* from uniform it fits positive-definite targets up to max/mean ≈ 20
+  (learnt likelihoods: 1.1–3) exactly; an extreme target (max/mean 244) stalls at 0.04–0.09 relative
+  error, as does a straight-through variant, while an unconstrained parameter reaches 1e-4.
+
+Test: `benchmarks/test_positive_definite.py` (O(3), SO(3), O(2), SO(2) with complex-type irreps;
+grid and square: projected blocks symmetric PSD, projection idempotent, maximum at e and Krein's
+inequality, λ_layer's maximum at e, exactly uniform start, gradients, fitting a non-uniform
+positive-definite target from uniform, and a trained `R3PointConv` keeping every mode at e).
+
+**Results** (projection; `-g O3 --learn_eq -L 2 -L_out 4 --eq_warmup 10`, grid, two seeds; `-align 0`
+switches the alignment loss off; λ = what the layers use, yardstick of section 16):
+
+| run | accuracy | PD share / mode offset | mean e (λ) | mean f (network) | r(e, f) | mean \|e − f\| | ratio | gap_e |
+|---|---|---|---|---|---|---|---|---|
+| ModelNet10 aligned, baseline | 0.92 | 0.004–0.006 / 0.00 | 0.62 | 0.42 | 0.74 | 0.23 | 0.66 | 0.02 |
+| … `--pd` | 0.92 | 0 / 0 | 0.56 | 0.42 | 0.69 | 0.19 | 0.76 | 0.02 |
+| … `--pd -align 0` | 0.92 | 0 / 0 | 0.58 | 0.42 | 0.72 | 0.20 | 0.72 | −0.01 |
+| ModelNet10-z, baseline | 0.88 | 0.010–0.014 / 0.00 | 0.62 | 0.44 | 0.75 | 0.26 | 0.68 | 0.41 |
+| … `--pd` | 0.88 | 0 / 0 | 0.54 | 0.46 | 0.62 | 0.23 | 0.86 | 0.28 |
+| … `--pd -align 0` | 0.87 | 0 / 0 | 0.47 | 0.45 | 0.56 | 0.22 | 0.98 | 0.25 |
+| ModelNet10 SO(3)-augmented, baseline | 0.72 | 0.001–0.022 / 0.00–0.08 | 0.71 | 0.94 | 0.65 | 0.23 | 4.9 | 0.00 |
+| … `-align 0` | 0.72 | 0.001 / **0.95–1.63** | 0.90 | 0.99 | 0.91 | 0.08 | 6.5 | −0.01 |
+| … `--pd` | 0.73 | 0 / 0 | 0.76 | 0.94 | 0.71 | 0.18 | 4.2 | 0.00 |
+| … `--pd -align 0` | 0.72 | 0 / 0 | **0.94** | 0.99 | **0.90** | **0.05** | 5.2 | −0.01 |
+
+(Accuracy: on aligned / z-rotated / SO(3)-rotated test clouds respectively. On SO(3)-augmented data
+the network is almost invariant, 1 − mean f ≈ 0.01–0.06, so the ratio is not meaningful there; read
+mean e against mean f.)
+- **`--pd` works:** the likelihoods are exactly positive definite with the mode at the identity in
+  every run, at about the baseline's accuracy (aligned 0.91–0.92, z 0.88, SO(3)-augmented 0.75–0.77
+  on rotated clouds). A five-seed check (seeds 0–4) of `--pd -align 0` against the baseline:
+
+  | | best epoch: baseline / `--pd -align 0` | last-5 mean: baseline / `--pd -align 0` | paired p |
+  |---|---|---|---|
+  | ModelNet10 aligned | 0.9247 ± 0.0029 / 0.9262 ± 0.0037 | 0.9145 ± 0.0041 / 0.9161 ± 0.0035 | 0.28 / 0.59 |
+  | ModelNet10-z (z test) | 0.8938 ± 0.0013 / 0.8934 ± 0.0026 | 0.8832 ± 0.0042 / 0.8845 ± 0.0036 | 0.81 / 0.62 |
+
+  Differences −0.04 to +0.15 points, per-seed differences within ±1 point either way: no cost.
+- **It replaces the alignment loss:** without it and without `--pd` the mode drifts on
+  SO(3)-augmented data (0.95–1.63); with `--pd -align 0` it stays at the identity, at the same
+  accuracy.
+- **The alignment loss itself causes unneeded breaking on SO(3)-augmented data.** The network is
+  almost exactly invariant there (mean f 0.94–0.99), but with the alignment loss λ breaks a lot
+  (mean e 0.71, 0.76 with `--pd`): pushing λ(e) to the top of the grid sharpens the peak at the
+  identity. Without it λ stays near uniform and matches the network (`--pd -align 0`: mean e 0.94,
+  |e − f| 0.05, r(e, f) 0.90). Part of what section 12 attributed to optimisation (λ breaking
+  symmetry the data does not single out) is therefore the alignment loss.
+- On aligned ModelNet10 `--pd` changes little (ratio 0.66 → 0.72–0.76). On ModelNet10-z the ratio
+  gets close to 1 (0.86–0.98), but λ's shape fits the network less (r(e, f) 0.75 → 0.56–0.62) and
+  its z preference weakens (gap 0.41 → 0.25–0.28); seed 0 broke more in its first layer in both
+  variants.
+- `--pd` does not make the layers nested (regains up to +0.28 on ModelNet10-z); combine it with
+  `--nest` for that.
+
+**Recommendation:** use `--pd -align 0` instead of the alignment loss: it fixes the mode exactly and
+avoids the alignment loss's unneeded breaking on rotation-augmented data, at no accuracy cost.
+
+## 19. 2D: Double MNIST, the `--no_norm` flag, and rotation subgroups
+
+### The `--no_norm` flag was inverted (fixed)
+
+In `experiments/double_mnist.py` and `experiments/medical_mnist2d.py` the flag was declared
+`action="store_false"` while the config used `normalization = not args.no_norm`. So the basis was
+**not** normalised by default and normalised only when `--no_norm` was passed. This has been so
+since the initial commit (the paper's code). Affected: every `medical_mnist2d.py` run in this study
+(MedMNIST3D, section 12, and MedMNIST2D, section 13), which did not pass the flag. Their accuracy
+differences against the normalised basis were not measured. Now `--no_norm` is `store_true`, and the
+Double MNIST sweep below uses the normalised basis.
+
+`double_mnist.py` also gained `--likelihood`, `--legacy_kl`, `--eq_warmup`, `--save_stats`,
+`--save_model`, `--pd` and `--eq_subgroup`; with wandb disabled it skips the per-epoch plots.
+`medical_mnist2d.py` now sets the likelihood switches through `util.configure_likelihood` and saves
+them in its config.
+
+### Double MNIST (54 runs)
+
+Two MNIST digits side by side, label the two-digit number (100 classes). Training data transforms
+each digit separately: `r0` none, `rC4` 90° steps, `rSO2` continuous rotations, `f` adds random
+flips. Models: fixed O(2), learnt O(2) with `-L 4 -L_out 4` (gridL4) or `-L 2 -L_out 4` (grid,
+square), and a plain CNN (one seed). Runs `runs/dm_<data>_<model>_s<seed>`; analysis
+`analysis/full_runs/analyse_2d.py dm_` → `analysis/dm_analysis.txt`.
+
+Test accuracy at the best validation epoch, mean of two seeds:
+
+| model | r0 | r0f | rC4 | rC4f | rSO2 | rSO2f |
+|---|---|---|---|---|---|---|
+| CNN | **0.958** | 0.888 | 0.868 | 0.723 | 0.795 | 0.606 |
+| fixed O(2) | 0.834 | 0.431 | 0.366 | 0.367 | 0.372 | 0.357 |
+| learnt, gridL4 | 0.950 | 0.920 | **0.908** | 0.843 | **0.892** | **0.824** |
+| learnt, grid | 0.950 | **0.923** | 0.900 | **0.848** | 0.883 | 0.808 |
+| learnt, square | 0.944 | 0.908 | **0.908** | 0.824 | 0.882 | 0.778 |
+
+On the SO(2)- and O(2)-rotated test sets (rC4 / rC4f only): learnt 0.71–0.72 / 0.41 and 0.61–0.63 /
+0.61–0.63, CNN 0.62 / 0.39 and 0.52 / 0.50, fixed 0.31 / 0.32.
+- Learnt equivariance is best whenever the data is transformed, by 3–22 points over the CNN, the
+  gap growing with the augmentation; with no transform the CNN is slightly better.
+- Fixed O(2) fails (0.36–0.43): an O(2)-invariant network cannot read the digit order (below).
+- The three learnt setups agree within about a point; square is 1–3 points lower with flips.
+- λ per layer: the first layer stays almost exactly equivariant (eq at 90°/180° 0.98–1.00, mirrors
+  0.85–0.99), the last breaks to about 0.8 (grid) and to about 0.53 for mirrors (square). This
+  layer profile is nearly the same for every data transform: λ does not reflect how much symmetry
+  the data has, as in 3D. Reading a two-digit number needs the late layers to break rotations
+  whatever the augmentation.
+
+### Rotation subgroups in 2D (`--eq_subgroup c4`)
+
+Constraining λ to be invariant under a **normal** subgroup keeps whole irreps: the symmetry
+guaranteed is the intersection of the kernels of the learnt irreps. For C_n in SO(2)/O(2) that
+means the frequencies divisible by n, so `c4` keeps every layer exactly 90°-equivariant while 45°,
+continuous rotations and (O(2)) the mirrors stay learnable. Non-normal subgroups (a single mirror,
+D_n in O(2), any axis in SO(3)/O(3)) need the partial block projection of `SubgroupProjection`; in
+O(3) the normal options are the inversion (even-parity irreps only) and SO(3) (l = 0 irreps only).
+Names in `util.EQ_SUBGROUPS`: O(2) `so2`, `c2`, `c4`, `c8`, `d1`, `d2`, `d4`; SO(2) `c2`, `c4`, `c8`.
+`c4` needs L ≥ 4 for any freedom. Test: `benchmarks/test_subgroup.py` section 5 (frequencies 1–3
+exactly 0; point convolution exact at 90/180/270° and broken at 45° and the mirrors; the grid
+`R2Conv` exactly 90°-equivariant, error 5e-7 against 1.4 unconstrained).
+
+On Double MNIST (gridL4, two seeds) it hurts badly: rC4 0.908 → **0.471** (SO(2) test 0.71 → 0.37),
+rSO2 0.892 → **0.459**. The constraint holds exactly (frequencies 1–3 stay 0); the task does not have
+that symmetry globally. The data rotates each digit separately, and a 180° rotation of the image of
+"ab" is "ba" with both digits rotated by another 180°, itself a valid training image. A network that
+is C4-invariant as a whole cannot read the digit order, which caps the accuracy near
+0.1 + 0.9 · 0.5 = 0.55. The unconstrained model keeps the early layers nearly equivariant and breaks
+180° in the late layers. A global subgroup constraint fits only when the whole task has the
+symmetry; here it would have to apply to the early layers only.
