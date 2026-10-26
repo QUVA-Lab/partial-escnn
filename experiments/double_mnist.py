@@ -35,6 +35,7 @@ from util import (
     Rotate90Transform,
     configure_likelihood,
     drop_eq_grads,
+    get_nesting_loss,
     save_run_stats,
     get_kl_loss,
     get_shift_loss,
@@ -226,6 +227,7 @@ def train_nn(
 
     max_validate_acc, max_test_acc = 0, 0
     stats = dict(epochs=[])
+    nest_rng = np.random.default_rng(config.iteration + 1)
 
     for epoch in range(epochs):
         start_time = time.time()
@@ -267,6 +269,8 @@ def train_nn(
                     + config.kl_div * kl_loss
                     + config.kl_uniform * kl_uniform
                 )
+                if config.nest and irrepmaps and epoch >= config.eq_warmup:
+                    loss += config.nest * get_nesting_loss(irrepmaps, config.group, config.nest_k, nest_rng)
 
                 if regularizer is not None:
                     reg = regularizer(model, config.conv_wd, config.basic_wd)
@@ -629,6 +633,9 @@ def create_config(args, iteration):
         legacy_kl=args.legacy_kl,
         pd=args.pd,
         eq_subgroup=args.eq_subgroup,
+        eq_subgroup_layers=args.eq_subgroup_layers,
+        nest=args.nest,
+        nest_k=args.nest_k,
         eq_warmup=args.eq_warmup,
         save_stats=args.save_stats,
         save_model=args.save_model,
@@ -871,6 +878,13 @@ if __name__ == "__main__":
                              "(the gauge the alignment loss fixes) and a high value at h only if the layer is nearly "
                              "h-equivariant (escnn2.kernels.irreps_mapping.POSITIVE_DEFINITE; benchmarks/README.md section 18)")
     parser.add_argument("--eq_warmup", type=int, default=0, help="keep the likelihoods uniform for this many epochs")
+    parser.add_argument("--nest", type=float, default=0.0,
+                        help="weight of the nesting loss: penalises a layer for being more equivariant to an element than "
+                             "the previous layer (util.get_nesting_loss; O2/SO2/O3/SO3; benchmarks/README.md section 17)")
+    parser.add_argument("--nest_k", type=int, default=4, help="random group elements per step for --nest")
+    parser.add_argument("--eq_subgroup_layers", type=int, default=None,
+                        help="with --eq_subgroup: constrain only the first N layers (layer index layer_id %% 100 %% 10), "
+                             "for symmetries the task has only locally; default every layer (benchmarks/README.md section 20)")
     parser.add_argument("--eq_subgroup", default=None,
                         help="constrain the learnt likelihoods to be invariant under a subgroup, so the layers can break "
                              "the symmetry only down to it: a name from util.EQ_SUBGROUPS (O2: so2, c2, c4, c8, d1, d2, "

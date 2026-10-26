@@ -247,7 +247,7 @@ EQ_SUBGROUPS = {
 def configure_likelihood(config):
     """Set escnn2.kernels.irreps_mapping's module switches from a run's config (before the
     model is built): LIKELIHOOD (--likelihood), KL_ESTIMATOR (--legacy_kl) and SUBGROUP
-    (--eq_subgroup, --eq_axis) and POSITIVE_DEFINITE (--pd). Training scripts and the analysis
+    (--eq_subgroup, --eq_axis), SUBGROUP_LAYERS (--eq_subgroup_layers) and POSITIVE_DEFINITE (--pd). Training scripts and the analysis
     call this alike."""
     import ast
     import escnn2.kernels.irreps_mapping as irreps_mapping
@@ -262,6 +262,8 @@ def configure_likelihood(config):
         table = EQ_SUBGROUPS.get(get("group"), {})
         sg_id = table[sg] if sg in table else ast.literal_eval(sg)
         irreps_mapping.SUBGROUP = (sg_id, get("eq_axis", "z") or "z")
+    n = get("eq_subgroup_layers", None)
+    irreps_mapping.SUBGROUP_LAYERS = int(n) if n is not None else None
 
 
 def head_norm_of(config) -> str:
@@ -270,9 +272,25 @@ def head_norm_of(config) -> str:
     return get("head_norm", None) or ("none" if get("no_head_bn", False) else "bn")
 
 
+_GROUPS_2D = {}
+
+
 def sample_elements(group_name: str, k: int, rng: np.random.Generator):
-    """``k`` random elements of O(3) / SO(3) as ``(flip, rotation vector, 3x3 matrix)``: axis
-    uniform, angle uniform in [0, pi] (more small rotations than Haar), flip uniform for O(3)."""
+    """``k`` random elements as ``(flip, parameter, matrix)``. O(3) / SO(3): rotation vector (axis
+    uniform, angle uniform in [0, pi], more small rotations than Haar) and the 3x3 matrix. O(2) /
+    SO(2): angle uniform in [0, 2 pi) and the 2x2 standard representation. Flip uniform for O(n)."""
+    if group_name in ("O2", "SO2"):
+        from escnn.group import o2_group, so2_group
+        if group_name not in _GROUPS_2D:
+            _GROUPS_2D[group_name] = o2_group() if group_name == "O2" else so2_group()
+        G = _GROUPS_2D[group_name]
+        std = G.irrep(1, 1) if group_name == "O2" else G.irrep(1)
+        out = []
+        for _ in range(k):
+            a = float(rng.uniform(0, 2 * np.pi))
+            flip = int(rng.integers(2)) if group_name == "O2" else 0
+            out.append((flip, a, std(G.element((flip, a)) if group_name == "O2" else G.element(a))))
+        return out
     from scipy.spatial.transform import Rotation
     out = []
     for _ in range(k):
@@ -282,6 +300,47 @@ def sample_elements(group_name: str, k: int, rng: np.random.Generator):
         flip = int(rng.integers(2)) if group_name == "O3" else 0
         out.append((flip, rv, (-1) ** flip * Rotation.from_rotvec(rv).as_matrix()))
     return out
+
+
+def data_axis(loader, n_batches: int = 16):
+    """The training data's distinguished principal axis, to initialise a learnt subgroup axis
+    (``irreps_mapping.AXIS_INIT``, ``--eq_axis_init data``): the mean over clouds of the centred,
+    trace-normalised second-moment matrix (over ``n_batches`` batches of a PyTorch Geometric
+    loader, with its training transforms), and the eigenvector whose eigenvalue is furthest from
+    the other two. Returns ``(axis, eigenvalues, separation)``, separation = that gap / the largest
+    eigenvalue (about 0 for isotropic data, where no axis is singled out)."""
+    C, n = torch.zeros(3, 3, dtype=torch.float64), 0
+    for i, data in enumerate(loader):
+        if i >= n_batches:
+            break
+        pos, b = data.pos.double().cpu(), data.batch.cpu()
+        k = int(b.max()) + 1
+        mean = torch.zeros(k, 3, dtype=pos.dtype).index_add_(0, b, pos) / torch.bincount(b, minlength=k)[:, None]
+        x = pos - mean[b]
+        Ci = torch.zeros(k, 3, 3, dtype=pos.dtype).index_add_(0, b, x[:, :, None] * x[:, None, :])
+        C += (Ci / Ci.diagonal(dim1=1, dim2=2).sum(-1)[:, None, None]).sum(0)
+        n += k
+    ev, V = torch.linalg.eigh(C / n)
+    gaps = [min(abs(float(ev[i] - ev[j])) for j in range(3) if j != i) for i in range(3)]
+    i = int(np.argmax(gaps))
+    return V[:, i].numpy(), ev.numpy(), gaps[i] / float(ev.max())
+
+
+def init_axis_from_data(config, loader, min_separation: float = 0.05):
+    """``--eq_axis_init data``: set ``irreps_mapping.AXIS_INIT`` from ``data_axis`` before the model
+    is built (left random when the data singles out no axis). Returns the stats to record."""
+    import escnn2.kernels.irreps_mapping as irreps_mapping
+    get = (lambda k, d=None: config.get(k, d)) if isinstance(config, dict) else (lambda k, d=None: getattr(config, k, d))
+    irreps_mapping.AXIS_INIT = None
+    if get("eq_axis_init", "random") != "data":
+        return {}
+    axis, ev, sep = data_axis(loader)
+    use = sep >= min_separation
+    print(f"data axis {np.round(axis, 3).tolist()} (eigenvalues {np.round(ev, 4).tolist()}, separation {sep:.3f})"
+          + ("" if use else ": no distinguished axis, learnt axes start at random"))
+    if use:
+        irreps_mapping.AXIS_INIT = axis
+    return dict(data_axis=axis.tolist(), data_axis_eigenvalues=ev.tolist(), data_axis_separation=sep, data_axis_used=use)
 
 
 def transform_batch(data, M: torch.Tensor, attrs=("pos", "normal")):
@@ -317,8 +376,16 @@ def _band_key(im, device):
 
 
 def _group_elements(G, elements):
-    return [G.element((fl, rv), param="EV") if isinstance(G, group.O3) else G.element(rv, param="EV")
-            for fl, rv, _ in elements]
+    """The ``(flip, parameter, matrix)`` elements as elements of the irrep map's group ``G``."""
+    if isinstance(G, group.O3):
+        return [G.element((fl, p), param="EV") for fl, p, _ in elements]
+    if isinstance(G, group.SO3):
+        return [G.element(p, param="EV") for fl, p, _ in elements]
+    if isinstance(G, group.O2):
+        return [G.element((fl, p)) for fl, p, _ in elements]
+    if isinstance(G, group.SO2):
+        return [G.element(p) for fl, p, _ in elements]
+    raise NotImplementedError(f"layer_equivariance: group {G}")
 
 
 def _translations_of(elements):
@@ -415,7 +482,7 @@ def get_nesting_loss(irrepmaps, group_name: str, k: int = 4, rng=None, n_points:
     fixed ``ElementBank`` of 256, with layer l-1 detached, so breaking more is free and the
     gradient reaches layer l only. Layers pair by ``layer_id`` and ``layer_id - 1``, as in
     ``get_kl_loss``; mean over pairs."""
-    assert group_name in ("O3", "SO3"), f"--nest: O3 / SO3 likelihoods only, not {group_name}"
+    assert group_name in ("O3", "SO3", "O2", "SO2"), f"--nest: O3 / SO3 / O2 / SO2 only, not {group_name}"
     rng = rng if rng is not None else np.random.default_rng()
     bank = _NEST_BANKS.get(group_name)
     if bank is None:

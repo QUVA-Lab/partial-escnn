@@ -95,6 +95,16 @@ SOS_COMPONENTS = 3
 # (Before the Fourier-convention fix below the layers used lambda(g^-1), up to scaling, so
 # this was right-invariance of lambda.) See benchmarks/README.md section 16.
 SUBGROUP: Optional[Tuple[Any, Union[str, bool]]] = None
+# Constrain only the first N layers to SUBGROUP (later layers are free), e.g. when the task has the
+# symmetry only locally: early layers see parts, late layers combine them. The layer index is
+# layer_id % 100 % 10, which matches the networks' id schemes (point networks: layer + 100 *
+# iteration; networks_cnn: channel * 10 + layer + 100 * iteration). None: every layer.
+SUBGROUP_LAYERS: Optional[int] = None
+
+
+def subgroup_applies(layer_id: int) -> bool:
+    """Is ``SUBGROUP`` applied to the irrep map of layer ``layer_id`` (``SUBGROUP_LAYERS``)?"""
+    return SUBGROUP is not None and (SUBGROUP_LAYERS is None or int(layer_id) % 100 % 10 < SUBGROUP_LAYERS)
 
 # Constrain every learnt likelihood to be a positive-definite function (read when an irrepmap
 # is constructed; class PSDProjection). The Fourier blocks int f psi of the logits ("grid",
@@ -230,15 +240,25 @@ def legacy_layer_coefficients(group: Group, irreps: List, fts_out: torch.Tensor)
     return torch.cat(out)
 
 
+# Initial direction (unit 3-vector) of every learnt SUBGROUP axis, e.g. the training data's
+# distinguished principal axis (experiments/util.py::data_axis, CLI --eq_axis_init data); None:
+# random (seeded). Read when a LearntAxis is constructed.
+AXIS_INIT: Optional[np.ndarray] = None
+
+
 class LearntAxis(torch.nn.Module):
     """The learnt rotation R (rotation vector ``axis_rotation``) that moves a SUBGROUP's z axis:
-    K_R = R K R^-1. Initialised at random (seeded). One per irrep map ("learn"), or one per
-    network shared by all its maps ("shared", see ``SubgroupProjection``)."""
+    K_R = R K R^-1. Initialised at random (seeded), or as the smallest rotation taking z to
+    ``AXIS_INIT``. One per irrep map ("learn"), or one per network shared by all its maps
+    ("shared", see ``SubgroupProjection``)."""
 
     def __init__(self, seed: int = 0):
         super().__init__()
         from scipy.spatial.transform import Rotation
-        rv = Rotation.random(random_state=int(seed or 0) % 2**31).as_rotvec()
+        if AXIS_INIT is not None:
+            rv = Rotation.align_vectors([np.asarray(AXIS_INIT, float)], [[0.0, 0.0, 1.0]])[0].as_rotvec()
+        else:
+            rv = Rotation.random(random_state=int(seed or 0) % 2**31).as_rotvec()
         self.axis_rotation = torch.nn.Parameter(torch.as_tensor(rv, dtype=torch.get_default_dtype()))
 
 
@@ -272,20 +292,24 @@ class PSDProjection(torch.nn.Module):
 
     @torch.no_grad()
     def project(self, fts: torch.Tensor) -> torch.Tensor:
-        out, pos = [], 0
-        for i, (d, triv) in enumerate(zip(self.sizes, self.trivial)):
-            W = getattr(self, f"W_{i}")
-            n = W.shape[1]
-            c = fts[pos:pos + n]
-            pos += n
-            if triv and self.skip_trivial:
-                out.append(c)
-                continue
-            M = (W.to(c.dtype) @ c).view(d, d)
-            ev, V = torch.linalg.eigh((M + M.T) / 2)
-            M = (V * ev.clamp(min=0)) @ V.T
-            out.append(getattr(self, f"Winv_{i}").to(c.dtype) @ M.reshape(-1))
-        return torch.cat(out)
+        # On the CPU in float64 with autocast off: the blocks are tiny (d <= 2 L + 1), and the CUDA
+        # eigensolver returned NaN for the all-zero blocks of a uniform likelihood under bf16 training.
+        with torch.autocast(device_type=fts.device.type, enabled=False):
+            c_all = fts.detach().to("cpu", torch.float64)
+            out, pos = [], 0
+            for i, (d, triv) in enumerate(zip(self.sizes, self.trivial)):
+                W = getattr(self, f"W_{i}").to("cpu", torch.float64)
+                n = W.shape[1]
+                c = c_all[pos:pos + n]
+                pos += n
+                if (triv and self.skip_trivial) or not bool(c.abs().max() > 0):
+                    out.append(c)
+                    continue
+                M = (W @ c).view(d, d)
+                ev, V = torch.linalg.eigh((M + M.T) / 2)
+                M = (V * ev.clamp(min=0)) @ V.T
+                out.append(getattr(self, f"Winv_{i}").to("cpu", torch.float64) @ M.reshape(-1))
+            return torch.cat(out).to(fts.device, fts.dtype)
 
 
 class SubgroupProjection(torch.nn.Module):
@@ -651,7 +675,7 @@ class IrrepsMapFourierBLact(torch.nn.Module):
         # transform once forward pass.
         self.fts_in.register_hook(partial(set_grad_flag, self))
 
-        if SUBGROUP is not None:
+        if subgroup_applies(layer_id):
             assert LIKELIHOOD != "sos", "SUBGROUP does not constrain the extra functions of 'sos'"
             from torch.nn.utils import parametrize
             parametrize.register_parametrization(

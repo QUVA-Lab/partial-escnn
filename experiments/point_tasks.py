@@ -55,6 +55,7 @@ from util import (  # noqa: E402
     save_run_stats,
     set_seed,
     configure_likelihood,
+    init_axis_from_data,
     head_norm_of,
     get_calibration_loss,
     get_nesting_loss,
@@ -246,6 +247,7 @@ def evaluate(model, loader, config, amp_dtype, extra):
 def train(config):
     set_seed(config.iteration)
     train_loader, test_loaders, n_out, extra = make_data(config)
+    axis_stats = init_axis_from_data(config, train_loader)
     model = build_model(config, n_out)
     print(f"Nr of model params: {sum(p.numel() for p in model.parameters() if p.requires_grad)}")
     irrepmaps = get_irrepsmaps(model)
@@ -257,7 +259,7 @@ def train(config):
     optimizer = make_optimizer(model, irrepmaps, config.lr, config.eq_wd)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.epochs)
 
-    stats = dict(amp=config.amp, task=config.task, metric=metric_name, epochs=[], iter_ms=[])
+    stats = dict(amp=config.amp, task=config.task, metric=metric_name, epochs=[], iter_ms=[], **axis_stats)
     if DEVICE == "cuda":
         torch.cuda.reset_peak_memory_stats()
     best = float("inf") if lower_better else -float("inf")
@@ -408,6 +410,12 @@ def main():
     p.add_argument("--eq_axis", default="z", choices=["z", "learn", "shared"],
                    help="with --eq_subgroup: the subgroup's axis is z, or learnt (initialised at random): per layer "
                         "(learn) or one axis for the whole network (shared)")
+    p.add_argument("--eq_axis_init", default="random", choices=["random", "data"],
+                   help="with --eq_axis learn/shared: initialise the learnt axis at random or at the training data's "
+                        "distinguished principal axis (util.data_axis; benchmarks/README.md section 20)")
+    p.add_argument("--eq_subgroup_layers", type=int, default=None,
+                   help="with --eq_subgroup: constrain only the first N layers (layer index layer_id %% 100 %% 10), "
+                        "for symmetries the task has only locally; default every layer (benchmarks/README.md section 20)")
     p.add_argument("--calib", type=float, default=0.0,
                    help="weight of the self-calibration loss: the likelihoods' degree of equivariance of the network "
                         "is pulled towards the one measured on the batch (util.get_calibration_loss; classification "

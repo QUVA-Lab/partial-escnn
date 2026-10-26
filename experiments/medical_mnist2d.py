@@ -62,6 +62,7 @@ from util import (
     RPPConv_L2,
     save_run_stats,
     configure_likelihood,
+    get_nesting_loss,
 )
 
 # print(torch.backends.opt_einsum.enabled)
@@ -252,6 +253,7 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
     # )
 
     max_test_acc, max_val_acc, min_val_loss = 0, 0, np.inf
+    nest_rng = np.random.default_rng(config.iteration + 1)
 
     for epoch in range(epochs):
         model.train()
@@ -292,6 +294,8 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
                     + config.kl_div * kl_loss
                     + config.kl_uniform * kl_uniform
                 )
+                if config.nest and irrepmaps:
+                    loss += config.nest * get_nesting_loss(irrepmaps, config.group, config.nest_k, nest_rng)
 
             if regularizer is not None:
                 reg = regularizer(model, config.conv_wd, config.basic_wd)
@@ -413,6 +417,8 @@ def train_nn(model, train_loader, test_loader, val_loader, config, counts=None):
     save_and_log_model(dict(config), model, optimizer)
     if SAVE_STATS:
         save_run_stats(SAVE_STATS, stats, irrepmaps, max_test_acc=max_test_acc, max_val_acc=max_val_acc)
+    if SAVE_MODEL:
+        torch.save({"state_dict": model.state_dict(), "config": dict(config)}, SAVE_MODEL)
 
 
 def load_checkpoint(model, model_name):
@@ -738,6 +744,9 @@ def create_config(args, iteration):
         legacy_kl=args.legacy_kl,
         pd=args.pd,
         eq_subgroup=args.eq_subgroup,
+        eq_subgroup_layers=args.eq_subgroup_layers,
+        nest=args.nest,
+        nest_k=args.nest_k,
     )
     return config
 
@@ -981,6 +990,14 @@ if __name__ == "__main__":
         default=None,
         help="write timings, peak memory and the learnt likelihoods to this file (torch.save)",
     )
+    parser.add_argument("--save_model", default=None, help="save the trained model (state_dict and config) to this file")
+    parser.add_argument("--nest", type=float, default=0.0,
+                        help="weight of the nesting loss: penalises a layer for being more equivariant to an element than "
+                             "the previous layer (util.get_nesting_loss; O2/SO2/O3/SO3; benchmarks/README.md section 17)")
+    parser.add_argument("--nest_k", type=int, default=4, help="random group elements per step for --nest")
+    parser.add_argument("--eq_subgroup_layers", type=int, default=None,
+                        help="with --eq_subgroup: constrain only the first N layers (layer index layer_id %% 100 %% 10), "
+                             "for symmetries the task has only locally; default every layer (benchmarks/README.md section 20)")
     parser.add_argument("--eq_subgroup", default=None,
                         help="constrain the learnt likelihoods to be invariant under a subgroup, so the layers can break "
                              "the symmetry only down to it: a name from util.EQ_SUBGROUPS (O2: so2, c2, c4, c8, d1, d2, "
@@ -995,6 +1012,7 @@ if __name__ == "__main__":
     USE_AMP = args.amp != "off"
     AMP_DTYPE = torch.bfloat16 if (DEVICE == "cpu" or args.amp == "bf16") else torch.float16
     SAVE_STATS = args.save_stats
+    SAVE_MODEL = args.save_model
     configure_likelihood(vars(args))
 
     for iteration in args.iterations:

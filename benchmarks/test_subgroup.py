@@ -18,6 +18,9 @@
    the frequencies divisible by 4 are learnt; point convolutions are exactly 90/180/270-degree
    equivariant but not at 45 degrees or (O(2)) for mirrors; the grid R2Conv is exactly
    90-degree equivariant, the same layer unconstrained is not
+6. --eq_subgroup_layers N: only layers with index < N are constrained (both layer-id schemes)
+7. --eq_axis_init data: a learnt axis starts at AXIS_INIT; util.data_axis finds z for tilt-like rods
+   and no axis for isotropic clouds
 """
 
 import os
@@ -288,6 +291,67 @@ def test_rotation_subgroups_2d(chk):
             f"err {errs['c4']:.1e} (unconstrained: {errs['none']:.1e})")
 
 
+def test_layer_range(chk):
+    """SUBGROUP_LAYERS: only the first N layers are constrained (layer index layer_id % 100 % 10:
+    point networks layer + 100 * iteration, networks_cnn channel * 10 + layer + 100 * iteration)."""
+    print("6. subgroup on the first N layers only (--eq_subgroup_layers)")
+    gs = g2.flipRot3dOnR3()
+    G = gs.fibergroup
+    im_mod.SUBGROUP, im_mod.SUBGROUP_LAYERS = ((False, False, -1), "z"), 2
+    try:
+        base = 70000
+        ids = {base + 0: True, base + 1: True, base + 2: False, base + 3: False,   # point networks
+               base + 101: True, base + 113: False}                              # networks_cnn, channel 0 / 1
+        maps = {i: IrrepsMapFourierBLact(i, G, L=2, L_out=4) for i in ids}
+    finally:
+        im_mod.SUBGROUP, im_mod.SUBGROUP_LAYERS = None, None
+    ok = all((maps[i].subgroup is not None) == want for i, want in ids.items())
+    chk(ok, "constrained exactly the layers with index < 2",
+        " ".join(f"{i - base}:{'K' if maps[i].subgroup is not None else '-'}" for i in ids))
+
+
+def test_axis_init(chk):
+    """AXIS_INIT / util.data_axis (--eq_axis_init data): a learnt axis starts at the data's
+    distinguished principal axis; isotropic data singles out none."""
+    print("7. learnt axis initialised from the data (--eq_axis_init data)")
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "experiments"))
+    from util import data_axis
+    target = np.array([0.3, -0.5, 0.81])
+    target /= np.linalg.norm(target)
+    im_mod.AXIS_INIT = target
+    try:
+        ax = im_mod.LearntAxis(seed=5)
+    finally:
+        im_mod.AXIS_INIT = None
+    got = Rotation.from_rotvec(ax.axis_rotation.detach().double().numpy()).apply([0, 0, 1.0])
+    chk(np.abs(got - target).max() < 1e-6, "LearntAxis starts at AXIS_INIT", f"{np.round(got, 4).tolist()}")
+
+    class B:      # a minimal batch: pos (N, 3), batch (N,)
+        def __init__(self, pos, batch):
+            self.pos, self.batch = pos, batch
+
+    rng = np.random.default_rng(0)
+
+    def rods(n_clouds, iso=False):
+        pos, bat = [], []
+        for c in range(n_clouds):
+            if iso:
+                p = rng.normal(size=(64, 3))
+            else:           # tilt-like: a rod at elevation 0 / 45 / 90 degrees, random azimuth
+                el, az = np.deg2rad(rng.choice([0, 45, 90])), rng.uniform(0, 2 * np.pi)
+                a = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
+                p = rng.uniform(-1, 1, (64, 1)) * a + 0.05 * rng.normal(size=(64, 3))
+            pos.append(p)
+            bat.append(np.full(64, c))
+        return B(torch.as_tensor(np.concatenate(pos)), torch.as_tensor(np.concatenate(bat)))
+
+    axis, ev, sep = data_axis([rods(64) for _ in range(8)])
+    chk(abs(abs(axis[2]) - 1) < 0.05 and sep > 0.05, "tilt-like rods: the axis is z",
+        f"axis {np.round(axis, 3).tolist()}, separation {sep:.3f}")
+    _, _, sep_iso = data_axis([rods(64, iso=True) for _ in range(8)])
+    chk(sep_iso < 0.05, "isotropic clouds: no distinguished axis", f"separation {sep_iso:.3f}")
+
+
 if __name__ == "__main__":
     chk = Checker()
     test_projector(chk)
@@ -296,5 +360,7 @@ if __name__ == "__main__":
     test_gradients(chk)
     test_shared(chk)
     test_rotation_subgroups_2d(chk)
+    test_layer_range(chk)
+    test_axis_init(chk)
     print("ALL PASS" if chk.ok else "SOME FAILED")
     sys.exit(0 if chk.ok else 1)
