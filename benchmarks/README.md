@@ -2156,6 +2156,11 @@ All 3D runs `-g O3 --learn_eq -L 2 -L_out 4 --eq_warmup 10`; "recipe" = `--nest 
   positive definite, so their results stand.
 - `medical_mnist2d.py` had no `--save_model` (which `train_many.sh` passes); added.
 - argparse help containing `%` broke `--help` in four scripts; escaped.
+- The learnable `escnn2.linear.Linear` rebuilt its fused basis map on every forward pass (~0.3–0.5 s
+  per call): it passed a fresh `torch.zeros(1, 1)` as the sampling point, and the fused maps are keyed
+  on the identity of the points. It now passes one buffer, so the map is measured once (later calls
+  0.3 ms, output equal to the unfused path; test `benchmarks/test_linear.py`). Affects the MLP
+  experiments and anything else built from learnable `Linear` layers.
 
 ### The recipe with `square`
 

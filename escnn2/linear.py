@@ -209,8 +209,12 @@ class Linear(EquivariantModule):
                     ),
                     recompute=True,
                 )
+                # The fused basis maps (escnn2/fused_basis.py) are keyed on the identity of the
+                # sampling points: pass this one buffer every time, so the map is measured once and
+                # reused (a fresh zeros(1, 1) per call rebuilt it on every forward pass, ~0.5 s).
+                self.register_buffer("_point", torch.zeros(1, 1), persistent=False)
                 if normalise_basis:
-                    self._basisexpansion.normalize(torch.zeros(1, 1))
+                    self._basisexpansion.normalize(self._point)
 
         else:
             raise ValueError(
@@ -277,10 +281,9 @@ class Linear(EquivariantModule):
             _matrix = self.basisexpansion(self.weights)
             _matrix = _matrix.reshape(_matrix.shape[0], _matrix.shape[1])
         elif isinstance(self.basisexpansion, BlocksBasisSampler):
-            _matrix = self.basisexpansion(
-                self.weights,
-                torch.zeros(1, 1, device=self.weights.device, dtype=self.weights.dtype),
-            ).permute(1, 2, 0)
+            if self._point.dtype != self.weights.dtype:
+                self._point = self._point.to(self.weights.dtype)
+            _matrix = self.basisexpansion(self.weights, self._point).permute(1, 2, 0)
             _matrix = _matrix.reshape(_matrix.shape[0], _matrix.shape[1])
 
         if self.bias is None:
