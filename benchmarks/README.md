@@ -10,9 +10,9 @@ using the venv at `/home/larsve/projects/thesis_venv`.
 
 ## Recommendations for learnt equivariance (summary, 2026-10-23)
 
-What the experiments in sections 11–19 support; evidence in brackets.
+What the experiments in sections 11–20 support; evidence in brackets.
 
-**Default recipe (3D point clouds):** `-g O3 --learn_eq -L 2 -L_out 4 --likelihood grid
+**Default recipe (3D point clouds):** `-g O3 --learn_eq -L 2 -L_out 4 --likelihood square
 --eq_warmup <10–20% of the epochs> -kl 1 -kl_U 1 --nest 10 --pd -align 0`, gated non-linearities and
 head batch norm (both defaults). `--pd -align 0` costs no accuracy (five seeds, ModelNet10 aligned and
 -z: −0.04 to +0.15 points, paired p 0.28–0.81; §18). The full recipe (three seeds) matches the
@@ -23,17 +23,18 @@ baseline's accuracy (within 0.3 points), keeps the layers nested and brings λ c
 |---|---|---|
 | non-linearity | gated | sampled FourierELU leaks; a "fixed" O(3) net learns orientations (§10) |
 | band limits | `-L 2 -L_out 4` (L_out ≥ 2 L) | at L_out 2 the used λ is not a density; L 4 runs away (§12) |
-| normalisation | `grid` for accuracy; `square` for an exactly readable λ | square matched or beat grid on 5 of 6 tasks but overfits chiral (0.70 vs ≈ 0.88); not quadrature / smoothed / sos (§13) |
+| normalisation | `square`, with the recipe | with the recipe it matches or beats grid on ModelNet10, ModelNet10-z and chiral (0.95, where square alone overfits at 0.71 and the grid recipe is unstable), best calibration, λ exactly what the layers use (§20); without the recipe use grid; not quadrature / smoothed / sos (§13) |
 | warm-up | 10–20% of the epochs | removes most unneeded breaking (§12) |
 | KL | `-kl 1 -kl_U 1`, also with `--nest` | stronger KL pulls λ to uniform at no gain (§14); without the inter-layer KL the last layer runs away (eq < 0 on aligned ModelNet10, §17) |
 | nesting | `--nest 10` | removes regains at no cost, calibration a little better (§17) |
 | mode / alignment | `--pd -align 0` | fixes the mode exactly at no accuracy cost; the alignment loss itself makes λ break symmetry on rotation-augmented data (§18) |
 | known global symmetry | `--eq_subgroup NAME`, fixed axis | free, λ gets the task's shape (§16) |
-| symmetry only local (e.g. per digit) | no subgroup constraint | it applies to every layer (c4 on Double MNIST: 0.91 → 0.47, §19) |
-| subgroup axis unknown | do not learn it | per layer or shared, it stays near its random start (§16) |
+| symmetry only local (e.g. per digit) | `--eq_subgroup NAME --eq_subgroup_layers 2` (early layers only), or none | all layers: c4 on Double MNIST 0.91 → 0.47; first 2 of 6: free (§19, §20) |
+| subgroup axis unknown | `--eq_axis shared --eq_axis_init data` | from the data's principal axis it ends 0.4–1.5° from the true axis and equals a fixed axis; from a random start it does not move (§16, §20). Needs data that single out an axis |
 | λ must match the network quantitatively | `--calib 10` | r(e, f) 0.88–1.00, but 4× training time (§16) |
 | avoid | `--eq_wd`, `--class_fn`, `--head_norm none/spectral` | no gain over warm-up; head gain control costs 7–24 points (§12, §16) |
 | precision | bf16 | reproduces fp32's λ; fp16 differs through GradScaler (§8) |
+| 2D scripts | basis normalised (default since the `--no_norm` fix); `--nest`, `--pd`, `--eq_subgroup[_layers]` available | normalised basis +1–2 points on MedMNIST (§20) |
 | comparisons with fixed | 16 channels | at 4 the fixed baseline is weak (§12) |
 
 **Reading λ.** Use eq(h) = 1 − TV(λ, λ(h⁻¹·)) of the likelihood the layers use (λ_layer for runs
@@ -2081,8 +2082,8 @@ In `experiments/double_mnist.py` and `experiments/medical_mnist2d.py` the flag w
 `action="store_false"` while the config used `normalization = not args.no_norm`. So the basis was
 **not** normalised by default and normalised only when `--no_norm` was passed. This has been so
 since the initial commit (the paper's code). Affected: every `medical_mnist2d.py` run in this study
-(MedMNIST3D, section 12, and MedMNIST2D, section 13), which did not pass the flag. Their accuracy
-differences against the normalised basis were not measured. Now `--no_norm` is `store_true`, and the
+(MedMNIST3D, section 12, and MedMNIST2D, section 13), which did not pass the flag. The rerun with the
+normalised basis (section 20) is 1–2 points better on average and leaves the conclusions unchanged. Now `--no_norm` is `store_true`, and the
 Double MNIST sweep below uses the normalised basis.
 
 `double_mnist.py` also gained `--likelihood`, `--legacy_kl`, `--eq_warmup`, `--save_stats`,
@@ -2141,3 +2142,94 @@ is C4-invariant as a whole cannot read the digit order, which caps the accuracy 
 0.1 + 0.9 · 0.5 = 0.55. The unconstrained model keeps the early layers nearly equivariant and breaks
 180° in the late layers. A global subgroup constraint fits only when the whole task has the
 symmetry; here it would have to apply to the early layers only.
+
+## 20. Follow-ups (2026-10-26): square recipe, data-initialised axis, per-layer subgroups, 2D nesting, MedMNIST rerun
+
+All 3D runs `-g O3 --learn_eq -L 2 -L_out 4 --eq_warmup 10`; "recipe" = `--nest 10 --pd -align 0 -kl 1
+-kl_U 1` (section 17). Lists `analysis/lists/{sqrec,axd,dmrec,dmc4l,medn,medn2}_*.txt`.
+
+**Fixed on the way.**
+- The PSD projection (`--pd`) returned NaN on the GPU for the all-zero blocks of a uniform likelihood
+  under bf16 (the CUDA eigensolver); 8 of 9 `square`-recipe runs crashed in the warm-up. It now runs
+  on the CPU in float64 with autocast off and skips zero blocks (blocks are at most (2L+1)², once per
+  update). The earlier `--pd` runs (grid) trained without NaN and their likelihoods checked exactly
+  positive definite, so their results stand.
+- `medical_mnist2d.py` had no `--save_model` (which `train_many.sh` passes); added.
+- argparse help containing `%` broke `--help` in four scripts; escaped.
+
+### The recipe with `square`
+
+| task | baseline grid | baseline square | recipe, grid | recipe, square |
+|---|---|---|---|---|
+| ModelNet10, best / last-5 | 0.925 / 0.915 (5 seeds) | – | 0.924 / 0.912 | **0.926 / 0.917** |
+| ModelNet10-z (z test) | 0.894 / 0.883 (5) | 0.894 / 0.886 | 0.892 / 0.885 | **0.895** / 0.882 |
+| chiral | 0.939 / 0.917 | 0.707 / 0.697 | 0.863 / 0.847 | **0.947 / 0.941** |
+
+Yardstick (section 16): square recipe on ModelNet10 mean |e − f| 0.16, ratio 0.86 (grid recipe
+0.18 / 0.78, baseline 0.23 / 0.66); ModelNet10-z ratio 0.85, z preference gap_e **0.48** (grid
+recipe 0.41); chiral mean e 0.70 against mean f 0.76 (ratio 1.24; square baseline 1.73).
+- **The recipe fixes square's chiral failure** (0.71 → 0.95, seeds 0.954 / 0.939 / 0.947), above
+  even the grid baseline. The grid recipe is unstable on chiral (seeds 0.905 / 0.739 / 0.944).
+- With the recipe, square matches or beats grid on all three tasks and gives the best calibration
+  of any setting so far, with λ exactly what the layers use. **The default becomes square.**
+- λ's task shape on chiral is still poor (r(e, g) 0.34): it breaks, but not specifically the
+  reflections.
+
+### Learnt subgroup axis initialised from the data (`--eq_axis_init data`)
+
+`util.data_axis`: the mean over training clouds (with the training transforms) of the centred,
+trace-normalised second-moment matrix; the eigenvector whose eigenvalue is furthest from the other two
+(separation = that gap / the largest eigenvalue; below 0.05 the axis stays random).
+`irreps_mapping.AXIS_INIT` sets the start of every `LearntAxis`. Grid, two seeds:
+
+| task | fixed z axis | learnt, random start (per layer / shared) | learnt, data start (per layer / shared) |
+|---|---|---|---|
+| tilt: accuracy / r(e, g) | 0.98 / 0.92 | 0.98 / 0.64, 0.72 / 0.22 | **0.98 / 0.91, 0.99 / 0.92** |
+| ModelNet10-z: accuracy / gap_e | 0.88 / 0.48 | 0.87 / 0.04, 0.81 / −0.13 | **0.87 / 0.44, 0.87 / 0.45** |
+| final axis, angle to z | – | 61–90° | **0.4–5.5°** (shared 0.4–1.5°) |
+
+- The data estimate is 1.5–4.3° from z (separation 0.23–0.31), and the shared axis then moves closer
+  (tilt 4.3° → 0.4°): the axis gradient works once the start is in the right neighbourhood.
+- A learnt axis started from the data equals knowing the axis. It needs data that single out an axis:
+  for orient (the coordinate axes, D2h) the data are isotropic and the start stays random.
+
+### Subgroup on the first layers only (`--eq_subgroup_layers N`)
+
+`irreps_mapping.SUBGROUP_LAYERS`: only maps with layer index `layer_id % 100 % 10` < N are constrained.
+Double MNIST, gridL4, c4, two seeds (test at best validation):
+
+| c4 on | rC4 (SO(2) test) | rSO2 |
+|---|---|---|
+| no layer | 0.908 (0.712) | 0.892 |
+| first 2 of 6 | **0.908** (0.714) | **0.894** |
+| first 4 of 6 | 0.895 (0.697) | 0.877 |
+| all 6 | 0.471 (0.373) | 0.459 |
+
+Exact 90° equivariance of the early layers is free (it does not improve accuracy either); constraining
+deeper layers costs, and all layers halve the accuracy (the late layers must break 180° to read the
+digit order, section 19).
+
+### Nesting in 2D (`--nest` on `double_mnist.py` / `medical_mnist2d.py`)
+
+`get_nesting_loss` now supports O(2)/SO(2) (elements are built from each irrep map's own group). The 2D
+recipe on Double MNIST (gridL4 `--nest 10 --pd -align 0`, two seeds): accuracy unchanged (rC4 0.906 vs
+0.908, rSO2 0.894 vs 0.892), layers nested (viol 0.00 vs up to 0.07), λ exactly positive definite with
+the mode at e; λ breaks somewhat more (last layer eq 0.70–0.71 vs 0.78–0.82). Note: exactly uniform λ
+is the maximum of eq(h), so the nesting loss has no gradient on a layer that has not moved yet (in
+training the task moves layers off uniform right after the warm-up).
+
+### MedMNIST with the normalised basis
+
+The rerun after the `--no_norm` fix (section 19), same settings, runs `*_norm_*` (test at best
+validation; 3D: 6 datasets, learnt two seeds and fixed one; 2D: OrganA and Path):
+
+| group | unnormalised → normalised (mean) |
+|---|---|
+| MedMNIST3D learnt | 0.773 → **0.792** |
+| MedMNIST3D fixed | 0.708 → 0.714 |
+| MedMNIST2D learnt (grid and square) | 0.810 → **0.820** |
+| MedMNIST2D fixed | OrganA 0.659 → 0.663, Path 0.826 → 0.846 |
+
+The normalised basis is mildly better (per dataset noisy: Organ3D +4.8, Adrenal +5.5, Synapse +2.8,
+Nodule −1.4 to −2.1, Fracture and Vessel mixed). The conclusions stand: learnt far above fixed on
+OrganMNIST3D (0.92 vs 0.52) and OrganAMNIST (0.82 vs 0.66), fixed still best on PathMNIST.
