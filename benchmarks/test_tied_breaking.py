@@ -15,6 +15,9 @@ basis maps on and off:
 5. gradients reach the weights and the likelihood when tied
 6. a SteerablePointNet with tied layers: a training step runs, and at the uniform start the network is
    unchanged by tying
+7. eval mode uses the tied kernel too (the point convolutions cache their filter in train(False); a
+   regression: the cache once bypassed the tying, so evaluation ran untied filters)
+8. a layer whose weights are all zero (e.g. a zero-initialised position kernel) has finite gradients when tied
 """
 
 import sys
@@ -171,6 +174,24 @@ def run(fused):
         else:
             print("  (4. no breaking-only weights in this layer)")
 
+        tb_save = tb.TIED_BREAKING
+        K_train = kernel(m).detach().clone()
+        m.eval()
+        K_eval = (m.expand_probe_filter() if isinstance(m, R3PointConv)
+                  else (m.filter if hasattr(m, "filter") else m.matrix)).detach()
+        m.train()
+        d_ev = float((K_eval.reshape(-1) - K_train.reshape(-1)).norm() / K_train.norm())
+        check(d_ev < 1e-5, "7. eval mode: the same tied kernel", f"{d_ev:.1e}")
+        with torch.no_grad():
+            w_save = m.weights.detach().clone()
+            m.weights.zero_()
+        m.zero_grad()
+        kernel(m).square().sum().backward()
+        g0 = m.weights.grad
+        check(g0 is not None and bool(torch.isfinite(g0).all()), "8. zero weights: finite gradients")
+        with torch.no_grad():
+            m.weights.copy_(w_save)
+        tb.TIED_BREAKING = tb_save
         m.zero_grad()
         kernel(m).square().sum().backward()
         g_w = m.weights.grad

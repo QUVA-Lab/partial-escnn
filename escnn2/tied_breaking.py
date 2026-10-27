@@ -44,6 +44,7 @@ __all__ = ["TIED_BREAKING", "TIED_PROBES", "tied", "breaking_fraction"]
 TIED_BREAKING: Optional[float] = None
 # Number of fixed probe vectors for n(w).
 TIED_PROBES: int = 4
+_EPS = 1e-24          # inside the square roots of the norms (a gradient at zero kernels)
 
 
 def _maps(module: torch.nn.Module):
@@ -112,8 +113,10 @@ def tied(module: torch.nn.Module, expand: Callable[[], torch.Tensor]) -> torch.T
         return expand()
     K, K0, maps = _parts(module, expand)
     n2 = torch.stack([_evaluate(expand, maps, z).float().square().sum() for z in _probes(module, maps, TIED_PROBES)]).mean()
-    breaking = (K - K0).float() / n2.sqrt().clamp_min(1e-12)
-    return (K0.float() + alpha * K0.float().norm() * breaking).to(K.dtype)
+    # eps-smoothed norms: a kernel that is exactly zero (e.g. a zero-initialised position kernel) would
+    # otherwise give a 0/0 gradient (NaN) through ||K_0|| and n(w)
+    breaking = (K - K0).float() / (n2 + _EPS).sqrt()
+    return (K0.float() + alpha * (K0.float().square().sum() + _EPS).sqrt() * breaking).to(K.dtype)
 
 
 @torch.no_grad()

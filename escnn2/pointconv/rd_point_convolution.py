@@ -270,7 +270,7 @@ class _RdPointConv(MessagePassing, EquivariantModule, ABC):
             else:
                 self.expanded_bias = None
             with torch.no_grad():
-                self._cached_probe_filter = self.basissampler.expand_on_probe(self.weights)
+                self._cached_probe_filter = tied(self, lambda: self.basissampler.expand_on_probe(self.weights))
         return super(_RdPointConv, self).train(mode)
 
     def evaluate_output_shape(self, input_shape: Tuple) -> Tuple:
