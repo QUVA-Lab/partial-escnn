@@ -28,7 +28,7 @@ from typing import Optional
 
 import torch
 
-__all__ = ["factorised_messages", "FACTORISED_PATH"]
+__all__ = ["factorised_messages", "edge_messages", "FACTORISED_PATH"]
 
 # Force an association order ("A" / "B") for testing; None chooses by cost.
 FACTORISED_PATH: Optional[str] = None
@@ -56,6 +56,9 @@ def _row_pointer(rows_sorted: torch.Tensor, n_rows: int, per_entry: int = 1) -> 
     crow = torch.zeros(n_rows + 1, dtype=torch.int64, device=rows_sorted.device)
     torch.cumsum(counts, 0, out=crow[1:])
     return crow
+
+
+@torch.compiler.disable  # sparse CSR products: run eagerly under torch.compile
 
 
 def factorised_messages(x: torch.Tensor, Y: torch.Tensor, D: torch.Tensor,
@@ -107,3 +110,30 @@ def factorised_messages(x: torch.Tensor, Y: torch.Tensor, D: torch.Tensor,
     S = _csr(crow, order, val, (n_out, E))
     A = torch.sparse.mm(S, P)                                         # (n_out, H'I)
     return A @ D.permute(0, 2, 1).reshape(Hp * I, O)
+
+
+@torch.compiler.disable  # sparse CSR products: run eagerly under torch.compile
+
+
+def edge_messages(x: torch.Tensor, Y: torch.Tensor, D: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
+    """Per-edge messages ``(E, O)``, ``K(δ_e) x[src_e]``, without forming per-edge filters:
+    ``S @ Z`` with ``Z = x @ D`` (``N_in × H'O``) and the sparse ``S[e, src_e·H' + h] = Y[e, h]``
+    (one row per edge). For layers that weight every message before aggregating it, such as
+    attention; memory ``O(E·H' + E·O)``.
+
+    Args:
+        x: source node features, ``(N_in, I)``
+        Y: harmonics at the edge offsets, ``(E, H')``; constant (no gradient)
+        D: filter on the harmonic probe, ``(H', O, I)``
+        src: source node of every edge, ``(E,)``
+    """
+    E, Hp = Y.shape
+    _, O, I = D.shape
+    n_in = x.shape[0]
+    if E == 0:
+        return x.new_zeros(0, O)
+    Z = (x @ D.permute(2, 0, 1).reshape(I, Hp * O)).view(n_in * Hp, O)
+    crow = torch.arange(0, (E + 1) * Hp, Hp, dtype=torch.int64, device=x.device)
+    col = (src[:, None] * Hp + torch.arange(Hp, device=x.device)).reshape(-1)
+    S = _csr(crow, col, Y.reshape(-1).to(Z.dtype), (E, n_in * Hp))
+    return torch.sparse.mm(S, Z)

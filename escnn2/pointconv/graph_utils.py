@@ -18,6 +18,9 @@ except ImportError:  # pragma: no cover - exercised only without torch_cluster
 __all__ = ["fps", "radius_edges", "knn_edges", "downsample"]
 
 
+@torch.compiler.disable  # custom torch_cluster kernels: run eagerly under torch.compile
+
+
 def fps(pos: torch.Tensor, batch: torch.Tensor, ratio: float, random_start: bool = False) -> torch.Tensor:
     """Indices of ``ceil(ratio * n)`` farthest-point-sampled points per cloud.
 
@@ -39,6 +42,9 @@ def fps(pos: torch.Tensor, batch: torch.Tensor, ratio: float, random_start: bool
             sel[k] = torch.argmax(dist)
         out.append(idx[sel])
     return torch.cat(out)
+
+
+@torch.compiler.disable  # custom torch_cluster kernels: run eagerly under torch.compile
 
 
 def radius_edges(pos: torch.Tensor, batch: torch.Tensor, centres: torch.Tensor,
@@ -67,6 +73,9 @@ def radius_edges(pos: torch.Tensor, batch: torch.Tensor, centres: torch.Tensor,
     return torch.stack([torch.cat(srcs), torch.cat(dsts)], dim=0)
 
 
+@torch.compiler.disable  # custom torch_cluster kernels: run eagerly under torch.compile
+
+
 def knn_edges(pos_src: torch.Tensor, batch_src: torch.Tensor, pos_dst: torch.Tensor,
               batch_dst: torch.Tensor, k: int) -> torch.Tensor:
     """Edges ``(source in pos_src, target in pos_dst)`` from the ``k`` nearest source
@@ -84,6 +93,9 @@ def knn_edges(pos_src: torch.Tensor, batch_src: torch.Tensor, pos_dst: torch.Ten
         srcs.append(i_src[nn].reshape(-1))
         dsts.append(i_dst[:, None].expand_as(nn).reshape(-1))
     return torch.stack([torch.cat(srcs), torch.cat(dsts)], dim=0)
+
+
+@torch.compiler.disable  # custom torch_cluster kernels: run eagerly under torch.compile
 
 
 def downsample(pos: torch.Tensor, batch: torch.Tensor, ratio: float, r: float,
