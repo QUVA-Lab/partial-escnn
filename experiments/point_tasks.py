@@ -171,7 +171,9 @@ def build_model(config, n_out):
     common = dict(group=config.group, channels=config.channels, max_freq=config.max_freq,
                   learn_eq=config.learn_eq, one_eq=config.one_eq, L_in=config.L_in, L_out=config.L_out,
                   normalise_basis=config.normalization, iteration=config.iteration,
-                  activation=config.activation)
+                  activation=config.activation, layer=getattr(config, "arch", "conv"),
+                  heads=getattr(config, "heads", 4), blocks=getattr(config, "blocks", 1),
+                  attention=getattr(config, "attention", "mlp"))
     head = dict(head_norm=head_norm_of(config))
     if config.task == "shapenet":
         return SteerablePointSegNet(n_parts=n_out, n_categories=SHAPENET_CATEGORIES, **common).to(DEVICE)
@@ -410,6 +412,12 @@ def main():
     p.add_argument("--eq_axis", default="z", choices=["z", "learn", "shared"],
                    help="with --eq_subgroup: the subgroup's axis is z, or learnt (initialised at random): per layer "
                         "(learn) or one axis for the whole network (shared)")
+    p.add_argument("--arch", default="conv", choices=["conv", "attention", "equiformer"],
+                   help="encoder layers: steerable convolutions, or steerable local attention (escnn2.pointconv."
+                        "R3PointAttention; query, key and value share the layer's likelihood)")
+    p.add_argument("--heads", type=int, default=4, help="attention heads for --arch attention / equiformer")
+    p.add_argument("--blocks", type=int, default=1, help="Equiformer blocks per encoder level (--arch equiformer)")
+    p.add_argument("--attention", default="mlp", choices=["mlp", "dot"], help="attention of the Equiformer blocks")
     p.add_argument("--eq_axis_init", default="random", choices=["random", "data"],
                    help="with --eq_axis learn/shared: initialise the learnt axis at random or at the training data's "
                         "distinguished principal axis (util.data_axis; benchmarks/README.md section 20)")

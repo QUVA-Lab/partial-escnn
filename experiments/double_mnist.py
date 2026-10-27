@@ -142,7 +142,19 @@ def make_data_loaders(config):
     return train_loader, test_loader, aug_loader, aug_test_loaders, validate_loader
 
 
+def grid_network(config, dim, n_classes, in_channels):
+    """``--net gridconv / gridattention``: the compact SteerableGridNet (networks/networks_grid.py)."""
+    from networks.networks_grid import SteerableGridNet
+    return SteerableGridNet(dim=dim, group=config.group, n_classes=n_classes, in_channels=in_channels,
+                            channels=config.grid_channels, layer="attention" if config.net == "gridattention" else "conv",
+                            heads=config.heads, learn_eq=config.learn_eq, one_eq=config.one_eq, L_in=config.L_in,
+                            L_out=config.L_out, normalise_basis=config.normalization,
+                            iteration=config.iteration).to(DEVICE)
+
+
 def create_network(config):
+    if getattr(config, "net", "default") != "default":
+        return grid_network(config, 2, 100, 1)
     if config.group == "CNN":
         return CNN(mnist_type=config.mnist_type, n_classes=100).to(DEVICE)
     elif config.rpp:
@@ -634,6 +646,9 @@ def create_config(args, iteration):
         pd=args.pd,
         eq_subgroup=args.eq_subgroup,
         eq_subgroup_layers=args.eq_subgroup_layers,
+        net=args.net,
+        grid_channels=args.grid_channels,
+        heads=args.heads,
         nest=args.nest,
         nest_k=args.nest_k,
         eq_warmup=args.eq_warmup,
@@ -878,6 +893,11 @@ if __name__ == "__main__":
                              "(the gauge the alignment loss fixes) and a high value at h only if the layer is nearly "
                              "h-equivariant (escnn2.kernels.irreps_mapping.POSITIVE_DEFINITE; benchmarks/README.md section 18)")
     parser.add_argument("--eq_warmup", type=int, default=0, help="keep the likelihoods uniform for this many epochs")
+    parser.add_argument("--net", default="default", choices=["default", "gridconv", "gridattention"],
+                        help="network: the script's default, or the compact networks_grid.SteerableGridNet with steerable "
+                             "convolutions (gridconv) or steerable local self-attention (gridattention) in every stage")
+    parser.add_argument("--grid_channels", type=int, default=8, help="fields after the first stage of --net grid*")
+    parser.add_argument("--heads", type=int, default=4, help="attention heads for --net gridattention")
     parser.add_argument("--nest", type=float, default=0.0,
                         help="weight of the nesting loss: penalises a layer for being more equivariant to an element than "
                              "the previous layer (util.get_nesting_loss; O2/SO2/O3/SO3; benchmarks/README.md section 17)")

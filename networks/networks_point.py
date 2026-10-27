@@ -4,7 +4,9 @@ Built from :class:`escnn2.pointconv.R3PointConv`, PointNet++-style:
 
 * **encoder** -- per level, centres by farthest-point sampling, edges from the points
   within the level's radius to each centre, a bipartite convolution into the centres
-  (``out_coords``), batch norm and a gated non-linearity. A level with ratio 1 keeps
+  (``out_coords``), batch norm and a gated non-linearity. With ``layer="attention"`` the
+  convolution of every level is a steerable local attention layer
+  (:class:`escnn2.pointconv.R3PointAttention`, ``heads`` heads) with the same interface. A level with ratio 1 keeps
   every point (no down-sampling; e.g. molecules).
 * :class:`SteerablePointNet` -- encoder, a last convolution to invariant (trivial)
   fields, per-cloud pooling and an MLP: classification or regression.
@@ -26,7 +28,7 @@ from escnn.group import directsum
 from escnn.nn import FieldType, GeometricTensor
 
 from escnn2 import gspaces
-from escnn2.pointconv import R3PointConv
+from escnn2.pointconv import EquiformerBlock, R3PointAttention, R3PointConv
 from escnn2.pointconv.graph_utils import downsample, knn_edges, radius_edges
 
 __all__ = ["SteerablePointNet", "SteerablePointSegNet"]
@@ -45,9 +47,11 @@ class _PointEncoder(torch.nn.Module):
 
     def __init__(self, group, channels, levels, max_freq, act_L, n_rings, max_num_neighbors,
                  learn_eq, one_eq, L_in, L_out, normalise_basis, iteration, in_scalars, use_normals,
-                 activation):
+                 activation, layer="conv", heads=1, blocks=1, attention="mlp"):
         super().__init__()
         assert activation in ("gated", "fourier"), activation
+        assert layer in ("conv", "attention", "equiformer"), layer
+        self.layer_kind, self.heads, self.attention_kind = layer, heads, attention
         self.act_kind = activation
         self.group_name = group
         self.gspace = GROUPS[group]()
@@ -74,14 +78,17 @@ class _PointEncoder(torch.nn.Module):
         self.convs = torch.nn.ModuleList()
         self.norms = torch.nn.ModuleList()
         self.acts = torch.nn.ModuleList()
+        self.blocks = torch.nn.ModuleList()
         t = self.in_type
         self.level_types = [t]
         for k in range(len(self.levels)):
             act = self.activation(channels * 2 ** k)
-            self.convs.append(self.conv(t, act.in_type))
+            self.convs.append(self.level_layer(t, act.in_type))
             self.norms.append(nn.IIDBatchNorm1d(act.in_type))
             self.acts.append(act)
             t = act.out_type
+            self.blocks.append(torch.nn.ModuleList(
+                [self.transformer_block(t) for _ in range(blocks if layer == "equiformer" else 0)]))
             self.level_types.append(t)
 
     def conv(self, in_type: FieldType, out_type: FieldType) -> R3PointConv:
@@ -91,6 +98,26 @@ class _PointEncoder(torch.nn.Module):
                             layer_id=self._id(self._layer), **self._conv_kw)
         self._layer += 1
         return layer
+
+    def level_layer(self, in_type: FieldType, out_type: FieldType) -> nn.EquivariantModule:
+        """An encoder level's layer with the next layer id: a convolution, or (``layer="attention"``)
+        a steerable local attention layer whose query, key and value kernels share that id."""
+        if self.layer_kind == "conv":
+            return self.conv(in_type, out_type)
+        f = self._max_freq
+        heads = self.heads if len(out_type) % self.heads == 0 else 1
+        layer = R3PointAttention(in_type, out_type, heads=heads, frequencies_cutoff=lambda r: f * r,
+                                 layer_id=self._id(self._layer), **self._conv_kw)
+        self._layer += 1
+        return layer
+
+    def transformer_block(self, t: FieldType) -> EquiformerBlock:
+        """An Equiformer-style block on a level's centres (``layer="equiformer"``), next layer id."""
+        f = self._max_freq
+        block = EquiformerBlock(t, heads=self.heads, attention=self.attention_kind, act_L=self.act_L,
+                                frequencies_cutoff=lambda r: f * r, layer_id=self._id(self._layer), **self._conv_kw)
+        self._layer += 1
+        return block
 
     def activation(self, c: int) -> nn.EquivariantModule:
         """``c`` fields of the irreps up to ``act_L``. "gated": each irrep times a sigmoid of
@@ -118,7 +145,7 @@ class _PointEncoder(torch.nn.Module):
     def encode(self, x: GeometricTensor, pos, batch) -> List[Tuple[GeometricTensor, torch.Tensor, torch.Tensor]]:
         """Features, positions and cloud indices at the input and after every level."""
         out = [(x, pos, batch)]
-        for (ratio, r), conv, norm, act in zip(self.levels, self.convs, self.norms, self.acts):
+        for (ratio, r), conv, norm, act, blocks in zip(self.levels, self.convs, self.norms, self.acts, self.blocks):
             if ratio < 1:
                 _, pos_c, batch_c, edge_index = downsample(pos, batch, ratio, r, self.max_num_neighbors)
                 delta = (pos[edge_index[0]] - pos_c[edge_index[1]]) / r
@@ -129,6 +156,11 @@ class _PointEncoder(torch.nn.Module):
                 delta = (pos[edge_index[0]] - pos[edge_index[1]]) / r
                 x = conv(x, edge_index, edge_delta=delta)
             x = act(norm(x))
+            if len(blocks):
+                ei = radius_edges(pos_c, batch_c, pos_c, batch_c, r, self.max_num_neighbors)
+                d = (pos_c[ei[0]] - pos_c[ei[1]]) / r
+                for block in blocks:
+                    x = block(x, ei, edge_delta=d)
             pos, batch = pos_c, batch_c
             out.append((x, pos, batch))
         return out
@@ -167,6 +199,10 @@ class SteerablePointNet(torch.nn.Module):
         activation: str = "gated",
         head_bn: bool = True,
         head_norm: Optional[str] = None,
+        layer: str = "conv",
+        heads: int = 4,
+        blocks: int = 1,
+        attention: str = "mlp",
     ):
         """
         Args:
@@ -192,11 +228,16 @@ class SteerablePointNet(torch.nn.Module):
                     (batch norm after the first linear layer; default), "bn_noaffine" (without
                     its learnt scale and shift), "none", or "spectral" (no batch norm; both
                     linear layers spectrally normalised, so the head is 1-Lipschitz)
+            layer: "conv", "attention" (steerable local attention in every encoder level) or
+                    "equiformer" (attention levels, each followed by ``blocks`` Equiformer-style
+                    blocks on its centres; escnn2.pointconv.EquiformerBlock)
+            blocks, attention: Equiformer blocks per level and their attention ("mlp" or "dot")
+            heads: attention heads (``layer="attention"``; 1 where a level's fields do not divide)
         """
         super().__init__()
         self.encoder = _PointEncoder(group, channels, levels, max_freq, act_L, n_rings, max_num_neighbors,
                                      learn_eq, one_eq, L_in, L_out, normalise_basis, iteration,
-                                     in_scalars, use_normals, activation)
+                                     in_scalars, use_normals, activation, layer, heads, blocks, attention)
         self.gspace, self.in_type = self.encoder.gspace, self.encoder.in_type
         self.pool = pool
         self.out_type = FieldType(self.gspace, [self.gspace.trivial_repr] * final_channels)
@@ -263,6 +304,10 @@ class SteerablePointSegNet(torch.nn.Module):
         dropout: float = 0.3,
         use_normals: bool = True,
         activation: str = "gated",
+        layer: str = "conv",
+        heads: int = 4,
+        blocks: int = 1,
+        attention: str = "mlp",
     ):
         """
         Per-point classification (part segmentation). Arguments as for
@@ -274,7 +319,7 @@ class SteerablePointSegNet(torch.nn.Module):
         super().__init__()
         enc = self.encoder = _PointEncoder(group, channels, levels, max_freq, act_L, n_rings,
                                            max_num_neighbors, learn_eq, one_eq, L_in, L_out,
-                                           normalise_basis, iteration, 0, use_normals, activation)
+                                           normalise_basis, iteration, 0, use_normals, activation, layer, heads, blocks, attention)
         self.gspace, self.in_type = enc.gspace, enc.in_type
         self.knn = knn
         n = len(enc.levels)
