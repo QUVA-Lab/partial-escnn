@@ -2364,3 +2364,87 @@ volumes/s (batch 32); the memory bus is now 73–87% busy, so attention is limit
 `k^d · (I + O + K) · B · |grid|` activations, and stays 4–5× slower than convolution per image. Next step,
 if needed: avoid materialising keys and values per offset (a fused kernel).
 
+
+## 23. Larger windows, a second form of attention, power, and a steerable ViT (2026-10-27)
+
+**Point 3 of section 22: contracting the filters on the other side** (`GridAttention(form=...)`,
+`grid_attention._attend`). The keys of the steerable grid attention depend on the offset,
+`k_iδ = K_K(δ) x_{i+δ}`, so `form="keys"` builds keys and values for every offset. `form="input"` (now the
+default) never does: the logits are `(K_K(δ)ᵀ q_i)ᵀ x_{i+δ}`, a per-offset, per-head query of the input's
+width, and the output is `Σ_δ K_V(δ)(α_iδ x_{i+δ})`, the attention-weighted shifted inputs times one matrix
+per head. `form="auto"` picks per side whichever intermediate is smaller (`heads · I` against `K` / `O`; in
+practice only the first layer). Both forms equal the per-pixel reference (≤ 3e-7, windows 3 and 5) and give
+the same gradients (`test_grid_attention.py` 1.). Default changed to `input` because, compiled, it is the
+fastest and most frugal everywhere, even where its intermediate is larger:
+
+Learnt, A100, median bf16 training step and energy per step (power × time; power includes the GPU's idle
+baseline of about 50–60 W; shared nodes vary ±10%), `bench_compile_grid.py`:
+
+| | form | eager: ms, W, J | compiled cores: ms, W, J |
+|---|---|---|---|
+| 2D attention 3×3, batch 128 | keys / input / auto | 58, 207, 12.0 / 59, 171, 10.1 / 58, 165, 9.6 | 47, 215, 10.0 / **39, 169, 6.6** / 42, 185, 7.7 |
+| 2D attention 5×5 | keys / input / auto | 113, 247, 27.9 / 99, 192, 18.9 / 92, 200, 18.3 | 81, 256, 20.8 / **52, 222, 11.5** / 59, 237, 14.1 |
+| 2D attention 7×7 | keys / input / auto | 191, 263, 50.3 / 150, 239, 35.8 / 134, 223, 29.8 | 134, 289, 38.8 / **73, 250, 18.3** / 89, 267, 23.6 |
+| 3D attention 3×3×3, batch 8 | keys / input / auto | 94, 210 / 75, 163 / 70, 162 | 71, 219, 15.6 / **48, 175, 8.4** / 50, 175, 8.7 |
+| 3D attention 5×5×5 | keys / input / auto | 294, 255 (26.2 GiB) / 174, 221 (8.3 GiB) / 161, 204 (7.7 GiB) | 187, 293, 54.7 / **97, 249, 24.3** / 104, 254, 26.4 |
+
+The time grows about with the window area; the input form's advantage grows with it (compiled 1.2× at 3×3,
+1.8× at 7×7; 3D 5³ 1.9×), as does its memory saving in eager mode (3D 5³: 26.2 → 8.3 GiB). `auto` uses the
+least memory where it differs. Equiformer blocks (wide in = out) with the input form: 2D 5×5 174 ms, 7×7 293 ms
+compiled (8.6 / 16.5 GiB); the 3D Equiformer at 5³ does not fit in 40 GB at batch 8 (125 offsets × full width;
+use `form="auto"` or smaller windows there).
+
+**Power.** Compiled cores draw about what eager does (200–290 W, set mainly by the batch size and window), so
+energy per step falls with the time: with `input` and compiled cores, 2D attention needs 45–64% less energy per
+step than the original eager `keys` path. Nothing comes near the A100's 400 W: these layers are limited by
+memory traffic (bus 50–87% busy), not by arithmetic.
+
+**`torch.compile(mode="reduce-overhead")`** (CUDA graphs, `bench_compile_grid.py --modes regional-ro`):
+0–7% faster than the default mode on the same models, within run-to-run noise; whether the graphs were
+actually captured was not logged (check with `TORCH_LOGS=perf_hints`). After the fixes the cores are
+memory-bound, not launch-bound, so there is little for CUDA graphs to remove.
+
+### A patch-based steerable ViT
+
+`escnn2/vit.py` (`SteerableViTBlock`, `RelativePositionBias`), `networks/networks_vit.py::SteerableViT`,
+training `experiments/image_vit.py`, test `benchmarks/test_vit.py` (all pass, CPU and GPU).
+- Patch embedding: a steerable convolution with kernel size = stride = patch (here 8 on 128², 16×16 tokens),
+  then batch norm and a gated non-linearity. Global attention between tokens through
+  `F.scaled_dot_product_attention`; query, key, value, output and feed-forward are pointwise steerable linear
+  maps; heads take whole fields.
+- Relative position bias `b_h(Δ)`: a steerable kernel from one scalar to one scalar per head on the
+  `(2T-1)²` offset grid. Isotropic for fixed equivariance; a non-uniform likelihood makes it direction-dependent
+  (test: 0.64 change under a 90° rotation). One likelihood per block, shared by the bias and all linear maps.
+- Exactly invariant (at uniform λ) to the grid's 90° rotations and mirrors when the patch grid fits the image
+  (≤ 2e-6, float32). Groups O(2), SO(2), D8, C8, D4, C4 and `trivial` (a plain ViT with the same structure).
+- `expand()` / `core()` split as in the grid Equiformer; `compile_cores()`.
+
+Data (`data/images.py`, prepared in a staging job; one `.npz` each in `datasets/images/`, raw downloads in
+`datasets/images/raw/`): **Imagenette** (10 ImageNet classes, upright photos; 8523 / 946 / 3925 at 128²;
+orientation is informative) and **Galaxy10 DECaLS** (10 morphologies; 14187 / 1772 / 1777 at 128², area
+averaged from 256²; no preferred orientation). The whole dataset sits on the GPU as uint8; augmentation runs
+there: pad-and-crop, flips, D4, or `rrc_flip` (random resized crop 25–100% area plus flips) with mixup /
+cutmix (`--mixup`, `--cutmix`). `test_acc_rot90` (the test set rotated by 90°) measures orientation reliance.
+
+Sizes (6 blocks = S, 12 = M, 8×8 patches): learnt O(2) 48 fields (192 channels) 2.15 / 4.26 M parameters;
+fixed O(2) 48 fields 0.44 / 0.86 M; fixed O(2) 108 fields (432 channels) 2.14 / 4.26 M (parameter-matched);
+plain ViT 192 fields (192 channels) 2.28 / 4.51 M (matched in width and parameters). Speed (A100, Imagenette
+S, alone, compiled cores): 6.9 / 3.9 / 4.6 / 2.8 s per epoch for learnt / fixed 48 / fixed 108 / plain; four
+runs sharing a GPU barely slow each other at 2 epochs, but in the 150-epoch runs (with evaluation every epoch
+and the stronger augmentation) epochs take 2–4× longer, so give such jobs ~2× the naive time.
+
+Runs (lists `analysis/lists/vit_{imagenette,galaxy10}_{S,M}.txt`, 150 epochs, recipe with a 15-epoch warm-up for
+the learnt runs, `rrc_flip` + mixup 0.8 / cutmix 1.0): in progress on 2026-10-27. Early (seed 0, partial):
+Imagenette S learnt 0.78 ≈ plain 0.78 > fixed 0.71–0.72; on 90°-rotated test images learnt and plain fall to
+0.57, fixed keeps 0.72. Galaxy10: fixed O(2) ahead. Full results: the transformer report.
+
+### Platonic Transformers with a learnable degree of equivariance
+
+Separate repository (fork of github.com/niazoys/PlatonicTransformers, branch `learnable_equivariance`, at
+`/gpfs/work3/1/hpmlprjs/partial_escnn/PlatonicTransformers`, own venv `.venv` with torch 2.4 and flash-attn
+2.7.4); documented in its `docs/learnable_equivariance.md`. In short: for a finite group's regular
+representation the equivariant linear map is the group average of `k W₀ k⁻¹`, so the learnable version is
+`W = Σ_k λ(k) k W₀ k⁻¹` with λ a probability vector over the group (exact eq(h), KL and nesting), optionally
+`W_eq + AB` (a low-rank adapter) and `tied_breaking` (the breaking's size tied to `‖W_eq‖`, so λ is the only
+gate). Its image models were found not to be rotation-invariant (patch contents are copied to every group
+element); a lifted patch embedding fixes that exactly for C4 / D4.
