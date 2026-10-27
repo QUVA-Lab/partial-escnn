@@ -8,6 +8,7 @@ from escnn.nn.modules.basismanager import BasisManager
 from escnn.nn.modules.basismanager import BlocksBasisExpansion  # , BlocksBasisSampler
 
 from .basissampler_blocks import BlocksBasisSampler
+from .tied_breaking import tied
 
 from .kernels_on_point import kernels_on_point
 
@@ -283,7 +284,8 @@ class Linear(EquivariantModule):
         elif isinstance(self.basisexpansion, BlocksBasisSampler):
             if self._point.dtype != self.weights.dtype:
                 self._point = self._point.to(self.weights.dtype)
-            _matrix = self.basisexpansion(self.weights, self._point).permute(1, 2, 0)
+            # tied_breaking.tied: unchanged unless tied_breaking.TIED_BREAKING is set
+            _matrix = tied(self, lambda: self.basisexpansion(self.weights, self._point)).permute(1, 2, 0)
             _matrix = _matrix.reshape(_matrix.shape[0], _matrix.shape[1])
 
         if self.bias is None:

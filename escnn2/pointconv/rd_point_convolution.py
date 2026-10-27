@@ -12,6 +12,7 @@ from escnn.nn.modules.equivariant_module import EquivariantModule
 from torch.nn import Parameter
 
 from ..basissampler_blocks import BlocksBasisSampler
+from ..tied_breaking import tied
 from ..rd_convolution import _RdConv
 from .factorised import factorised_messages
 
@@ -192,7 +193,8 @@ class _RdPointConv(MessagePassing, EquivariantModule, ABC):
         cached = getattr(self, "_cached_probe_filter", None)
         if not self.training and cached is not None:
             return cached
-        return self.basissampler.expand_on_probe(self.weights)
+        # tied_breaking.tied: unchanged unless tied_breaking.TIED_BREAKING is set (or for fixed layers)
+        return tied(self, lambda: self.basissampler.expand_on_probe(self.weights))
 
     def expand_filter(self, points: torch.Tensor) -> torch.Tensor:
         """Expand the filter in terms of :attr:`weights` and sample it on ``points``
