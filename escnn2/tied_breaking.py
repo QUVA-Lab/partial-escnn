@@ -23,9 +23,10 @@ individually would forbid their breaking.
 
 Implementation: the layer's own expansion is evaluated with injected coefficient vectors
 (``fused_basis._inject_fts_out``, as the fused maps are measured), so it works for every expansion path
-(basis-level, coefficient-level and direct-sum fusion, and the unfused one): the kernel itself plus one
-expansion vectorised with ``torch.func.vmap`` over the ``1 + P`` coefficient vectors of the equivariant part
-and the probes (``TIED_BATCHED``; falls back to ``2 + P`` separate expansions if vmap fails). Hooked into ``_RdConv.expand_parameters`` (R2Conv,
+(basis-level, coefficient-level and direct-sum fusion, and the unfused one): one expansion vectorised with
+``torch.func.vmap`` over ``2 + P`` coefficient vectors -- the trivial part of ``fts_out`` (``K_0``), its
+non-trivial part (the breaking ``A_w lambda_perp``, computed directly) and the probes (``TIED_BATCHED``;
+falls back to separate expansions if vmap fails). Hooked into ``_RdConv.expand_parameters`` (R2Conv,
 R3Conv and the grid attention layers), ``Linear.expand_parameters`` and the point convolutions'
 ``expand_probe_filter`` (point attention). Not into ``DepthwisePointKernel`` or the implicit kernels.
 
@@ -137,23 +138,38 @@ def _parts(module, expand):
 
 def tied(module: torch.nn.Module, expand: Callable[[], torch.Tensor]) -> torch.Tensor:
     """``expand()`` (a learnable layer's kernel), tied when ``TIED_BREAKING`` is set; unchanged otherwise or
-    for layers without a likelihood. The equivariant part and the probes are evaluated in one batched
-    expansion (:func:`_evaluate_many`)."""
+    for layers without a likelihood.
+
+    One batched expansion (:func:`_evaluate_many`) over ``2 + P`` coefficient vectors: the trivial part of
+    ``fts_out`` (gives ``K_0``), its non-trivial part (gives the breaking ``A_w lambda_perp`` directly, with the
+    gradient to the likelihood) and the ``P`` probes (give ``n(w)``). The breaking is computed directly rather
+    than as ``K - K_0``: for a layer whose breaking map is tiny, ``n(w)`` is tiny too and dividing the rounding
+    difference ``K - K_0`` by it would turn float noise into a large spurious breaking; ``A_w lambda_perp`` and
+    ``n(w)`` are both linear in ``A_w``, so their ratio is well defined (and exactly zero at uniform lambda)."""
     alpha = TIED_BREAKING
     if alpha is None or not _maps(module):
         return expand()
     maps = _maps(module)
-    K = expand()                                                    # refreshes fts_out if needed
+    if not getattr(module, "_tied_warm", False):
+        # the first expansion of a layer builds its lazy state (fused maps, caches; random probing inside),
+        # which must not happen under vmap
+        with torch.no_grad():
+            expand()
+        module._tied_warm = True
+    for im in maps:
+        im.get_fourier_transforms([])                               # refresh fts_out (with autograd) if stale
     probes = _probes(module, maps, TIED_PROBES)
-    batch = [torch.stack([(im.fts_out * _trivial_mask(im, im.fts_out)).detach()] + [z[i] for z in probes])
-             for i, im in enumerate(maps)]                          # (1 + P, F_m) per map
-    Ks = _evaluate_many(expand, maps, batch)
-    K0, KP = Ks[0], Ks[1:]
-    n2 = KP.float().square().flatten(1).sum(1).mean()
+    batch = []
+    for i, im in enumerate(maps):
+        f, mask = im.fts_out, _trivial_mask(im, im.fts_out)
+        batch.append(torch.stack([(f * mask).detach(), f * (1 - mask)] + [z[i].to(f) for z in probes]))
+    Ks = _evaluate_many(expand, maps, batch)                        # (2 + P, *kernel)
+    K0, breaking, KP = Ks[0].float(), Ks[1].float(), Ks[2:].float()
+    n2 = KP.square().flatten(1).sum(1).mean()
     # eps-smoothed norms: a kernel that is exactly zero (e.g. a zero-initialised position kernel) would
     # otherwise give a 0/0 gradient (NaN) through ||K_0|| and n(w)
-    breaking = (K - K0).float() / (n2 + _EPS).sqrt()
-    return (K0.float() + alpha * (K0.float().square().sum() + _EPS).sqrt() * breaking).to(K.dtype)
+    out = K0 + alpha * (K0.square().sum() + _EPS).sqrt() * breaking / (n2 + _EPS).sqrt()
+    return out.to(Ks.dtype)
 
 
 @torch.no_grad()
