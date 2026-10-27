@@ -68,19 +68,23 @@ class EquivariantLayerNorm(EquivariantModule):
 
     def forward(self, x: GeometricTensor) -> GeometricTensor:
         assert x.type == self.in_type
-        t = x.tensor
+        return GeometricTensor(self.normalise(x.tensor), self.out_type, coords=x.coords)
+
+    def normalise(self, t: torch.Tensor) -> torch.Tensor:
+        """The layer norm on a plain tensor ``(N, C, *spatial)``: per point (or grid position)."""
         out = torch.empty_like(t)
+        ones = (1,) * (t.dim() - 2)
         for j in range(len(self.irrep_ids)):
             idx = getattr(self, f"idx_{j}")                       # (n, d)
-            X = t[:, idx]                                         # (N, n, d)
+            X = t[:, idx]                                         # (N, n, d, *spatial)
             if self.trivial[j]:
                 X = X - X.mean(1, keepdim=True)
             rms = X.float().pow(2).mean((1, 2), keepdim=True).add(self.eps).sqrt().to(X.dtype)
-            X = X / rms * getattr(self, f"scale_{j}").to(X.dtype)[None, :, None]
+            X = X / rms * getattr(self, f"scale_{j}").to(X.dtype).view(1, -1, 1, *ones)
             if self.trivial[j]:
-                X = X + getattr(self, f"shift_{j}").to(X.dtype)[None, :, None]
-            out[:, idx.reshape(-1)] = X.reshape(X.shape[0], -1)
-        return GeometricTensor(out, self.out_type, coords=x.coords)
+                X = X + getattr(self, f"shift_{j}").to(X.dtype).view(1, -1, 1, *ones)
+            out[:, idx.reshape(-1)] = X.reshape(X.shape[0], -1, *X.shape[3:])
+        return out
 
     def evaluate_output_shape(self, input_shape):
         return input_shape

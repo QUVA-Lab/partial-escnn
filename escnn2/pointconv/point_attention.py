@@ -97,6 +97,12 @@ class DepthwisePointKernel(torch.nn.Module):
         return torch.sparse.mm(S, Z)
 
 
+def _uniform_width(head_of: torch.Tensor, heads: int) -> int:
+    """Channels per head if every head has the same number (heads are consecutive), else 0."""
+    counts = torch.bincount(head_of, minlength=heads)
+    return int(counts[0]) if bool((counts == counts[0]).all()) else 0
+
+
 def _head_channels(t: FieldType, heads: int) -> List[torch.Tensor]:
     """Channel indices of each head: consecutive groups of whole fields of ``t``."""
     n = len(t)
@@ -167,6 +173,10 @@ class PointAttention(EquivariantModule):
         self.register_buffer("head_of_k", head_of_k, persistent=False)
         self.register_buffer("head_of_v", head_of_v, persistent=False)
         self.register_buffer("k_dims", torch.bincount(head_of_k, minlength=heads).float(), persistent=False)
+        # channels per head when equal for all heads (heads are consecutive): per-head sums and the
+        # weighting of the values are then views and broadcasts instead of a scatter and a gather
+        self.dk = _uniform_width(head_of_k, heads)
+        self.dv = _uniform_width(head_of_v, heads)
         self.last_attention: Optional[torch.Tensor] = None
 
     def attention(self, x: GeometricTensor, edge_index: torch.Tensor, edge_delta: torch.Tensor,
@@ -192,8 +202,11 @@ class PointAttention(EquivariantModule):
             z = torch.nn.functional.leaky_relu(k + q[dst], 0.2).view(k.shape[0], self.heads, -1)
             logits = (z * self.attn_weight.to(z.dtype)).sum(-1)                               # (E, heads)
         else:
-            dots = torch.zeros(k.shape[0], self.heads, dtype=k.dtype, device=k.device)
-            dots = dots.index_add(1, self.head_of_k, q[dst] * k)                               # (E, heads)
+            if self.dk:
+                dots = (q[dst] * k).view(k.shape[0], self.heads, self.dk).sum(-1)               # (E, heads)
+            else:
+                dots = torch.zeros(k.shape[0], self.heads, dtype=k.dtype, device=k.device)
+                dots = dots.index_add(1, self.head_of_k, q[dst] * k)
             logits = dots / self.k_dims.to(dots.dtype).sqrt()
         return edge_softmax(logits.float(), dst, num_nodes=n_out), v
 
@@ -208,7 +221,10 @@ class PointAttention(EquivariantModule):
             edge_delta = x.coords[edge_index[0]] - pos_out[edge_index[1]]
         alpha, v = self.attention(x, edge_index, edge_delta, n_out, pos_out)
         self.last_attention = alpha.detach()
-        weighted = v * alpha[:, self.head_of_v].to(v.dtype)
+        if self.dv:
+            weighted = (v.view(v.shape[0], self.heads, self.dv) * alpha.to(v.dtype).unsqueeze(-1)).view(v.shape[0], -1)
+        else:
+            weighted = v * alpha[:, self.head_of_v].to(v.dtype)
         out = torch.zeros(n_out, v.shape[1], dtype=v.dtype, device=v.device).index_add(0, edge_index[1], weighted)
         if not self.depthwise:      # (depthwise: the value's linear map carries the bias)
             bias = self.value.expanded_bias if not self.value.training else self.value.expand_bias()

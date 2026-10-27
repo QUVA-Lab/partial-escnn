@@ -18,8 +18,9 @@ products are invariant. With ``learnable_eq=True`` the three filters share one l
 (one ``layer_id``).
 
 Computation: the ``k^d`` shifted copies of the input are gathered once and keys and values of all
-offsets come from one batched matrix product each. Memory: they are kept for the backward pass
-(``k^d · (I + O + K) · B · |grid|``); ``checkpoint=True`` recomputes them in the backward pass
+offsets come from one batched matrix product each; with heads of equal width (the usual case) the
+per-head dot products and the weighting of the values are reshapes and broadcasts over all
+offsets at once. Memory: they are kept for the backward pass (``k^d · (I + O + K) · B · |grid|``); ``checkpoint=True`` recomputes them in the backward pass
 instead, so only one layer's worth is alive at a time.
 """
 
@@ -48,33 +49,49 @@ def _head_index(t: FieldType, heads: int) -> torch.Tensor:
     return idx
 
 
+def _uniform_width(head_of: torch.Tensor, heads: int) -> int:
+    """Channels per head if every head has the same number (heads are consecutive), else 0."""
+    counts = torch.bincount(head_of, minlength=heads)
+    return int(counts[0]) if bool((counts == counts[0]).all()) else 0
+
+
 def _attend(x: torch.Tensor, q: torch.Tensor, Fk: torch.Tensor, Fv: torch.Tensor,
-            head_of_k: torch.Tensor, head_of_v: torch.Tensor, heads: int, k: int) -> torch.Tensor:
+            head_of_k: torch.Tensor, head_of_v: torch.Tensor, heads: int, k: int,
+            dk: int = 0, dv: int = 0, offsets: Optional[Tuple[Tuple[int, ...], ...]] = None) -> torch.Tensor:
     """The attention core: ``x (B, I, *S)``, ``q (B, K, *S)``, filters ``(K|O, I, k, ...)``;
     returns ``(B, O, *S)`` without bias. The ``k^d`` shifted copies of the input are gathered once
     (``(n, I, B·|S|)``), and keys and values of all offsets come from one batched matrix product
-    each (batch = offset)."""
+    each (batch = offset). With ``dk``/``dv`` (channels per head of keys / values, when equal for
+    all heads) the per-head sums and the weighting of the values are views and broadcasts over
+    all offsets at once; otherwise (heads of unequal width) a scatter over the channels and a loop
+    over the offsets. ``offsets``: the window's offsets (default: all ``k^d``, computed here --
+    the layers pass them precomputed, as ``itertools.product`` breaks a ``torch.compile`` graph)."""
     d = x.dim() - 2
     B, I = x.shape[:2]
     S = tuple(x.shape[2:])
     p = k // 2
-    xp = F.pad(x, (p, p) * d)
-    shifts = torch.stack([xp[(slice(None), slice(None)) + tuple(slice(oi, oi + si) for oi, si in zip(o, S))]
-                          for o in itertools.product(range(k), repeat=d)])              # (n, B, I, *S)
-    n = shifts.shape[0]
-    X = shifts.transpose(1, 2).reshape(n, I, -1)                                          # (n, I, B|S|)
+    xp = F.pad(x, (p, p) * d).transpose(0, 1)                                            # (I, B, *S+2p)
+    X = torch.stack([xp[(slice(None), slice(None)) + tuple(slice(oi, oi + si) for oi, si in zip(o, S))]
+                     for o in (offsets or tuple(itertools.product(range(k), repeat=d)))])                    # (n, I, B, *S)
+    n = X.shape[0]
+    X = X.view(n, I, -1)                                                                  # (n, I, B|S|)
     Kn = Fk.reshape(Fk.shape[0], I, n).permute(2, 0, 1)                                   # (n, K, I)
     Vn = Fv.reshape(Fv.shape[0], I, n).permute(2, 0, 1)                                   # (n, O, I)
-    keys = torch.bmm(Kn, X).view(n, -1, B, *S)                                            # (n, K, B, *S)
-    vals = torch.bmm(Vn, X).view(n, -1, B, *S)                                            # (n, O, B, *S)
-    qk = keys * q.transpose(0, 1).unsqueeze(0)                                            # (n, K, B, *S)
-    dots = torch.zeros((n, heads, B) + S, dtype=qk.dtype, device=qk.device).index_add(1, head_of_k, qk)
+    keys = torch.bmm(Kn, X)                                                               # (n, K, B|S|)
+    vals = torch.bmm(Vn, X)                                                               # (n, O, B|S|)
+    qf = q.transpose(0, 1).reshape(q.shape[1], -1)                                        # (K, B|S|)
+    if dk and dv:
+        dots = (keys.view(n, heads, dk, -1) * qf.view(1, heads, dk, -1)).sum(2)          # (n, heads, B|S|)
+        alpha = torch.softmax(dots.float() / dk ** 0.5, dim=0).to(x.dtype)
+        out = (vals.view(n, heads, dv, -1) * alpha.unsqueeze(2)).sum(0)                  # (heads, dv, B|S|)
+        return out.view(-1, B, *S).transpose(0, 1)
+    dots = torch.zeros((n, heads, keys.shape[-1]), dtype=keys.dtype, device=keys.device).index_add(1, head_of_k, keys * qf)
     k_dims = torch.bincount(head_of_k, minlength=heads).to(dots.dtype)
-    alpha = torch.softmax(dots.float() / k_dims.sqrt().view((1, heads, 1) + (1,) * d), dim=0).to(x.dtype)
-    out = vals[0] * alpha[0, head_of_v]                                                   # (O, B, *S)
-    for j in range(1, n):          # one offset at a time: no (n, O, B, *S) temporary
+    alpha = torch.softmax(dots.float() / k_dims.sqrt().view(1, heads, 1), dim=0).to(x.dtype)
+    out = vals[0] * alpha[0, head_of_v]                                                   # (O, B|S|)
+    for j in range(1, n):          # one offset at a time: no (n, O, B|S|) temporary
         out = out + vals[j] * alpha[j, head_of_v]
-    return out.transpose(0, 1)
+    return out.view(-1, B, *S).transpose(0, 1)
 
 
 class GridAttention(EquivariantModule):
@@ -105,6 +122,9 @@ class GridAttention(EquivariantModule):
         self.layer_id = self.value.layer_id
         self.register_buffer("head_of_k", _head_index(self.key_type, heads), persistent=False)
         self.register_buffer("head_of_v", _head_index(out_type, heads), persistent=False)
+        self.dk, self.dv = _uniform_width(self.head_of_k, heads), _uniform_width(self.head_of_v, heads)
+        self.offsets = tuple(itertools.product(range(kernel_size), repeat=in_type.gspace.dimensionality))
+        self._core = self.core
 
     @staticmethod
     def _filter(conv) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -112,19 +132,37 @@ class GridAttention(EquivariantModule):
             return conv.filter, conv.expanded_bias
         return conv.expand_parameters()
 
-    def forward(self, x: GeometricTensor) -> GeometricTensor:
-        assert x.type == self.in_type
-        q = self.query(x).tensor
+    def expand(self) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Query, key and value filters and the bias, built from the current parameters (eager: the
+        learnt likelihood's caches and refresh flags live here)."""
+        Fq, _ = self._filter(self.query)
         Fk, _ = self._filter(self.key)
         Fv, bias = self._filter(self.value)
-        args = (x.tensor, q, Fk.to(q.dtype), Fv.to(q.dtype), self.head_of_k, self.head_of_v, self.heads, self.kernel_size)
+        return Fq, Fk, Fv, bias
+
+    def core(self, x: torch.Tensor, Fq: torch.Tensor, Fk: torch.Tensor, Fv: torch.Tensor,
+             bias: Optional[torch.Tensor]) -> torch.Tensor:
+        """The layer on a plain tensor ``(B, I, *spatial)`` given the expanded filters: a pure tensor
+        function with fixed shapes, which ``torch.compile`` handles without graph breaks."""
+        conv = F.conv2d if x.dim() == 4 else F.conv3d
+        q = conv(x, Fq, padding=self.kernel_size // 2)
+        args = (x, q, Fk.to(q.dtype), Fv.to(q.dtype), self.head_of_k, self.head_of_v, self.heads, self.kernel_size,
+                self.dk, self.dv, self.offsets)
         if self.checkpoint and torch.is_grad_enabled():
             out = torch_checkpoint(_attend, *args, use_reentrant=False)
         else:
             out = _attend(*args)
         if bias is not None:
             out = out + bias.view((1, -1) + (1,) * (out.dim() - 2)).to(out.dtype)
-        return GeometricTensor(out, self.out_type)
+        return out
+
+    def compile_core(self, **compile_kwargs) -> None:
+        """Run :meth:`core` through ``torch.compile`` (the filter expansion stays eager)."""
+        self._core = torch.compile(self.core, **compile_kwargs)
+
+    def forward(self, x: GeometricTensor) -> GeometricTensor:
+        assert x.type == self.in_type
+        return GeometricTensor(self._core(x.tensor, *self.expand()), self.out_type)
 
     def evaluate_output_shape(self, input_shape: Tuple) -> Tuple:
         return (input_shape[0], self.out_type.size) + tuple(input_shape[2:])

@@ -3,7 +3,8 @@
     cd benchmarks
     python test_grid_attention.py
 
-1. the 2D layer equals a direct per-pixel reference (unfolded windows, per-head softmax)
+1. the 2D layer equals a direct per-pixel reference (unfolded windows, per-head softmax), with
+   heads of equal width (views over all offsets) and of unequal width (the fallback)
 2. equivariance under the grid's symmetries (90-degree rotations, mirrors / the inversion):
    exact for fixed layers and for learnable ones at the uniform start; 2D O(2), SO(2), 3D O(3), SO(3)
 3. a non-uniform learnt likelihood breaks it (the relaxation works)
@@ -103,6 +104,12 @@ def run(chk, name, gs, dim, elements):
         randomise(layer)
         err = float((layer(x).tensor - reference_2d(layer, x)).abs().max() / reference_2d(layer, x).abs().max())
         chk(err < 1e-5, "1. equals the direct per-pixel reference", f"{err:.1e}")
+        uneven = FieldType(gs, [gs.trivial_repr] + vec * 3)          # heads of 1 + 2 and 2 + 2 channels
+        layer = make(cls, in_t, uneven, True)
+        randomise(layer)
+        assert not layer.dk and not layer.dv
+        err = float((layer(x).tensor - reference_2d(layer, x)).abs().max() / reference_2d(layer, x).abs().max())
+        chk(err < 1e-5, "1. equals the reference with heads of unequal width", f"{err:.1e}")
 
     for learn in (False, True):
         layer = make(cls, in_t, out_t, learn)

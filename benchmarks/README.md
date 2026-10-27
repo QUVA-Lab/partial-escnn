@@ -2273,7 +2273,8 @@ convolution: 1.8× on point clouds, 6× on 56² images, 9.5× on 28³ volumes (3
 A100 at batch 32). Point-cloud Equiformer runs leave the GPU mostly idle (108 W of 400 W, memory bus
 8–14% busy: launch-bound), so pack more runs per GPU. `torch.compile` (`bench_compile.py`) does not help:
 459 graphs / 458 graph breaks (escnn's Python bookkeeping, data-dependent shapes, torch_cluster
-kernels, which are marked `torch.compiler.disable`), 9 minutes to compile, steps 1.7× slower.
+kernels, which are marked `torch.compiler.disable`), 9 minutes to compile, steps 1.7× slower. Grid
+attention has since become 2–3.5× faster, and on grids regional compilation now pays off (section 22).
 
 **Results** (best test accuracy, two seeds; learnt = the recommended recipe with `square`):
 
@@ -2295,3 +2296,71 @@ kernels, which are marked `torch.compiler.disable`), 9 minutes to compile, steps
   lacks the task's shape for every layer, as for convolutions.
 - Double MNIST in `SteerableGridNet` (attention 15–27 points ahead of convolution) mostly measures that
   network's limits: it ends in a global mean, so digit positions are lost (the SteerableCNN reaches 0.91).
+
+## 22. Scaling, a grid Equiformer, and faster attention (2026-10-27)
+
+**How close the networks get to saturating an A100** (`bench_scale.py sweep`: bf16 training steps
+until out of memory; `nvidia-smi` sampled every 100 ms; `bench_scale.py profile`: torch.profiler at the
+largest size; results in `scale_results/`: `sweep_all.json` before the attention fix below,
+`sweep_grid2d.json` / `sweep_grid3d.json` after it; Chrome traces not checked in).
+- Point clouds (O(3), 1024 points per cloud) are bound by launches and Python overhead, not by the GPU.
+  Convolution takes 34 ms (fixed) / 40 ms (learnt) per step from 32 to 256 clouds; at 512 clouds the SMs are
+  20–64% busy at 137–197 W of 400 W. Attention scales roughly linearly from about 256 clouds and comes
+  closest to saturating the GPU (82–92% SM at 512 clouds, 186–205 W). Equiformer has a floor of about
+  160 ms per step (c4, 32 clouds) and reaches 266 ms at 512. The profile: 1758 (conv), 3170 (attention),
+  7179 (Equiformer) kernels per step, GPU busy 51% / 86% / 79% at 512 clouds.
+- `nvidia-smi`'s "utilisation" is the share of time any kernel runs, not how much of the chip it uses:
+  90% at 200 W means small kernels that never fill the GPU. Read it together with the power draw.
+- Grid convolution scales to 13.5k images/s (2D, 56², batch 2048: 93% SM, 252 W). Grid attention was
+  limited by its own bookkeeping (below).
+
+**A grid Equiformer** (`escnn2/grid_equiformer.py::GridEquiformerBlock`; `SteerableGridNet(layer="equiformer",
+blocks=…)`): the point block's structure on grids. Pre-norm residual; `EquivariantLayerNorm` per position
+(`normalise` now takes trailing spatial dimensions); dot-product grid attention; feed-forward of
+pointwise steerable linear maps (`escnn2.linear.Linear`, applied as an einsum over channels) around a
+gated non-linearity; one λ per block. Like the point network, each stage is an attention layer followed by
+the blocks. Test: `test_grid_equiformer.py` (layer norm per position equals the point layer norm;
+equivariance ≤ 3e-7 under 90° rotations, mirrors and the inversion for O(2), SO(2), O(3), fixed and learnt at
+uniform λ; non-uniform λ breaks it (0.09–0.29); one λ per block with gradients; compiled = eager to 2e-7;
+whole networks invariant to 5e-7).
+
+**Built for regional compilation.** `GridAttention` and `GridEquiformerBlock` split their forward into
+`expand()` (filters, matrices and biases from the parameters: everything that touches the learnt
+likelihood's caches, refresh flags and fused maps, which `torch.compile` cannot trace) and `core(x, filters…)`
+(plain tensors, fixed shapes). `compile_core()` compiles only the latter; `SteerableGridNet.compile_cores()`
+does it for the whole network. The window offsets are passed in as constants: `itertools.product` inside the
+traced function was the core's only graph break. Whole-model `torch.compile` gains nothing for the fixed
+network (×1.05, many breaks at the escnn wrappers) and crashes TorchDynamo 2.5 for the learnt one (an
+assertion on unpacking `*self.expand()` after a break).
+
+**The grid attention was bound by bookkeeping, not arithmetic.** The first profile (2D learnt Equiformer,
+batch 128: 231 ms GPU time per step) put 17% in the `index_add` that sums query·key over each head's
+channels (a scatter, slow in bf16) plus 3% in its backward, 4% in the `alpha[j, head_of_v]` gather and most of
+the rest in the per-offset loop's multiplies, accumulations, copies and fills; the matrix products took
+about 6 ms, the filter expansion 27 ms (fixed: 7 ms). Compiling the cores could not help (×0.99–1.05): the
+scatter does not fuse. The fix in `grid_attention._attend`, used when every head has the same number of
+channels (`_uniform_width`; all our networks): the per-head sums are a reshape plus a sum and the weighting
+of the values is a broadcast summed over all offsets at once; the shifted input copies are built directly in
+the layout of the batched products (one copy fewer). Heads of unequal width keep the old path; both are
+tested against the per-pixel reference (`test_grid_attention.py` 1.). The same change in
+`PointAttention` (dot-product logits and the weighting of edge values; `test_point_attention.py` 2. covers
+both widths); the edge-to-node scatter remains there.
+
+Effect (A100, 2D O(2) 56², 3D O(3) 28³, 8 channels, median bf16 training step, `bench_compile_grid.py`;
+"compiled" = `compile_cores()`, 1–3.5 minutes to compile, same first-step loss as eager to 1e-4):
+
+| | before | after, eager | after, compiled cores |
+|---|---|---|---|
+| 2D attention, learnt, batch 128 | 122 ms | 58 ms | 48 ms |
+| 2D Equiformer, learnt, batch 128 | 238 ms | 140 ms | 95 ms |
+| 2D Equiformer, fixed, batch 128 | 220 ms | 122 ms | 78 ms |
+| 3D attention, learnt, batch 8 | 280 ms | 93 ms | 68 ms |
+| 3D Equiformer, learnt, batch 8 | 548 ms | 233 ms | 135 ms |
+
+Peak memory falls too (3D attention at batch 8: 5.9 GiB eager, 2.9 GiB compiled; 2D attention at batch 1024:
+27.8 → 20.1 GiB), and checkpointing now saves only about 10% of the time when turned off. Throughput at
+the largest batch that fits: 2D attention 1304 → 2907 images/s (batch 1024), 3D attention 34 → 119
+volumes/s (batch 32); the memory bus is now 73–87% busy, so attention is limited by moving its
+`k^d · (I + O + K) · B · |grid|` activations, and stays 4–5× slower than convolution per image. Next step,
+if needed: avoid materialising keys and values per offset (a fused kernel).
+

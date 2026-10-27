@@ -149,3 +149,6 @@ modelnet
 
 data/modelnet2/
 data/modelnet2
+
+# profiler traces (large)
+benchmarks/scale_results/trace_*.json

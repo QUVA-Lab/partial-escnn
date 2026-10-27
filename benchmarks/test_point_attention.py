@@ -6,7 +6,8 @@
 1. edge_messages (per-edge messages through one sparse matrix) equals the per-edge filters of
    the convolution applied to the source features
 2. the attention layer equals a direct reference: per-edge filters for keys and values, the
-   query convolution, per-head dot products, a softmax over each node's incoming edges
+   query convolution, per-head dot products, a softmax over each node's incoming edges; with
+   heads of equal width (views) and of unequal width (the scatter fallback)
 3. equivariance: fixed layers and learnable layers at the uniform start are exactly equivariant
    (O(3), SO(3), O(2)), and their attention weights are invariant
 4. with a non-uniform learnt likelihood the layer is not equivariant (the relaxation works)
@@ -149,6 +150,15 @@ def run(chk, name, gs, dim3):
     ref = reference(layer, x, pos, ei)
     err = float((y - ref).abs().max() / ref.abs().max())
     chk(err < 1e-5, "2. attention = direct reference", f"{err:.1e}")
+    vec = [gs.basespace_action] if dim3 else [gs.irrep(1, 1)]
+    uneven = FieldType(gs, [gs.trivial_repr] + vec * 3)            # heads of unequal width
+    layer_u = make(cls, in_t, uneven, learn=True)
+    randomise(layer_u)
+    assert not layer_u.dk and not layer_u.dv
+    y = layer_u(GeometricTensor(x, in_t, pos), ei).tensor
+    ref = reference(layer_u, x, pos, ei)
+    err = float((y - ref).abs().max() / ref.abs().max())
+    chk(err < 1e-5, "2. attention = direct reference, heads of unequal width", f"{err:.1e}")
 
     for learn in (False, True):
         layer = make(cls, in_t, out_t, learn=learn)
