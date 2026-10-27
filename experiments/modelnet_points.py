@@ -33,6 +33,7 @@ from torch_geometric.loader import DataLoader  # noqa: E402
 
 from networks.networks_point import SteerablePointNet  # noqa: E402
 from util import (  # noqa: E402
+    layer_breaking_fractions,
     get_irrepsmaps,
     get_kl_loss,
     get_shift_loss,
@@ -213,7 +214,8 @@ def train(config):
             log_learned_equivariance(irrepmaps, epoch + 1, config, sphere=False)
 
     if config.save_stats:
-        save_run_stats(config.save_stats, stats, irrepmaps, max_test_acc=best_acc)
+        save_run_stats(config.save_stats, stats, irrepmaps, max_test_acc=best_acc,
+                       breaking_fraction=layer_breaking_fractions(model))
     if config.save_model:
         torch.save({"state_dict": model.state_dict(), "config": dict(config.items())}, config.save_model)
     return best_acc
@@ -292,6 +294,10 @@ def main():
                    help="parametrise the learnt likelihoods as positive-definite functions: mode exactly at the identity "
                         "(the gauge the alignment loss fixes) and a high value at h only if the layer is nearly "
                         "h-equivariant (escnn2.kernels.irreps_mapping.POSITIVE_DEFINITE; benchmarks/README.md section 18)")
+    p.add_argument("--tied_breaking", type=float, default=None, metavar="ALPHA",
+                   help="tie the size of each learnt layer's symmetry breaking to its equivariant part (breaking = ALPHA "
+                        "||K_0|| x a lambda-weighted direction), so the likelihood is the only gate on it "
+                        "(escnn2.tied_breaking; benchmarks/README.md section 24)")
     p.add_argument("--likelihood", default="grid", choices=["grid", "quadrature", "smoothed", "square", "sos"],
                    help="normalisation of the learnt likelihoods (SO(3)/O(3)); see escnn2.kernels.irreps_mapping.LIKELIHOOD "
                         "and benchmarks/README.md section 13")

@@ -892,6 +892,10 @@ if __name__ == "__main__":
                         help="parametrise the learnt likelihoods as positive-definite functions: mode exactly at the identity "
                              "(the gauge the alignment loss fixes) and a high value at h only if the layer is nearly "
                              "h-equivariant (escnn2.kernels.irreps_mapping.POSITIVE_DEFINITE; benchmarks/README.md section 18)")
+    parser.add_argument("--tied_breaking", type=float, default=None, metavar="ALPHA",
+                   help="tie the size of each learnt layer's symmetry breaking to its equivariant part (breaking = ALPHA "
+                        "||K_0|| x a lambda-weighted direction), so the likelihood is the only gate on it "
+                        "(escnn2.tied_breaking; benchmarks/README.md section 24)")
     parser.add_argument("--eq_warmup", type=int, default=0, help="keep the likelihoods uniform for this many epochs")
     parser.add_argument("--net", default="default", choices=["default", "gridconv", "gridattention"],
                         help="network: the script's default, or the compact networks_grid.SteerableGridNet with steerable "

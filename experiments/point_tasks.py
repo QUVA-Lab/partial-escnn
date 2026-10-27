@@ -45,6 +45,7 @@ from torch_geometric.loader import DataLoader  # noqa: E402
 
 from networks.networks_point import SteerablePointNet, SteerablePointSegNet  # noqa: E402
 from util import (  # noqa: E402
+    layer_breaking_fractions,
     get_irrepsmaps,
     get_kl_loss,
     get_shift_loss,
@@ -340,7 +341,7 @@ def train(config):
         summary = dict(best_test_metric=best)
         if test_at_best_val is not None:
             summary.update(best_val_metric=best_val, test_at_best_val=test_at_best_val)
-        save_run_stats(config.save_stats, stats, irrepmaps, **summary)
+        save_run_stats(config.save_stats, stats, irrepmaps, breaking_fraction=layer_breaking_fractions(model), **summary)
     if config.save_model:
         torch.save({"state_dict": model.state_dict(), "config": dict(config.items())}, config.save_model)
     return best
@@ -437,6 +438,10 @@ def main():
                    help="parametrise the learnt likelihoods as positive-definite functions: mode exactly at the identity "
                         "(the gauge the alignment loss fixes) and a high value at h only if the layer is nearly "
                         "h-equivariant (escnn2.kernels.irreps_mapping.POSITIVE_DEFINITE; benchmarks/README.md section 18)")
+    p.add_argument("--tied_breaking", type=float, default=None, metavar="ALPHA",
+                   help="tie the size of each learnt layer's symmetry breaking to its equivariant part (breaking = ALPHA "
+                        "||K_0|| x a lambda-weighted direction), so the likelihood is the only gate on it "
+                        "(escnn2.tied_breaking; benchmarks/README.md section 24)")
     args = p.parse_args()
     if args.rot_test is None:
         args.rot_test = "none" if args.task.startswith("synthetic") else "so3"

@@ -1027,6 +1027,10 @@ if __name__ == "__main__":
     parser.add_argument("--pd", action="store_true",
                         help="parametrise the learnt likelihoods as positive-definite functions (escnn2.kernels.irreps_mapping."
                              "POSITIVE_DEFINITE; benchmarks/README.md section 18)")
+    parser.add_argument("--tied_breaking", type=float, default=None, metavar="ALPHA",
+                   help="tie the size of each learnt layer's symmetry breaking to its equivariant part (breaking = ALPHA "
+                        "||K_0|| x a lambda-weighted direction), so the likelihood is the only gate on it "
+                        "(escnn2.tied_breaking; benchmarks/README.md section 24)")
 
     args = parser.parse_args()
     AMP_MODE = args.amp

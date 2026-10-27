@@ -2448,3 +2448,49 @@ representation the equivariant linear map is the group average of `k W₀ k⁻¹
 `W_eq + AB` (a low-rank adapter) and `tied_breaking` (the breaking's size tied to `‖W_eq‖`, so λ is the only
 gate). Its image models were found not to be rotation-invariant (patch contents are copied to every group
 element); a lifted patch embedding fixes that exactly for C4 / D4.
+
+## 24. Tied symmetry breaking: the likelihood as the only gate (2026-10-27, branch `escnn_tied`)
+
+**The problem.** A learnt layer's kernel is linear in the likelihood's normalised Fourier coefficients
+(`fts_out`, the property the fused maps use): `K(w, λ̂) = K₀(w) + A_w λ̂_⊥`, with `K₀` from the trivial
+coefficient (λ's mean: the equivariant part) and `A_w λ̂_⊥` from the others (the breaking). The breaking's size
+is (how far λ is from uniform) × (the size of `A_w`), and the second factor is free: the weights can grow it
+while λ stays near uniform, so the KL penalty stays small and λ's eq(h) reads near 1 while the layer breaks the
+symmetry. Some basis elements contribute only to the breaking (no equivariant part); growing their weights
+inflates it directly. This is one reason how far λ moves depends on the network's gain (section 16) and why λ
+over- or understates the measured equivariance in places.
+
+**Tied breaking** (`escnn2/tied_breaking.py`, `TIED_BREAKING = alpha`, CLI `--tied_breaking ALPHA` in every
+training script via `util.configure_likelihood`; off by default):
+`K = K₀ + α ‖K₀‖ A_w λ̂_⊥ / n(w)`, `n(w)² = mean_p ‖A_w z_p‖²` over `TIED_PROBES = 4` fixed unit probe
+coefficient vectors `z_p` (an estimate of `‖A_w‖_F / √F_⊥`). The breaking is exactly zero at uniform λ and grows
+with `λ̂_⊥` (roughly `α ‖K₀‖ ‖λ̂_⊥‖`); scaling the weights only scales the whole kernel. Norms are per layer, not
+per irrep pair (some pairs, e.g. between different irreps in pointwise maps, have no equivariant part; tying them
+individually would forbid their breaking). The parts are evaluated through the layer's own expansion with
+injected coefficient vectors (`fused_basis._inject_fts_out`, as the fused maps are measured), so every
+expansion path works; `2 + P` expansions per step instead of 1. Hooked into `_RdConv.expand_parameters`
+(R2Conv, R3Conv, grid attention), `Linear.expand_parameters` and the point convolutions' `expand_probe_filter`
+(point attention); not into `DepthwisePointKernel` or the implicit kernels.
+
+Pitfall found on the way: with gradients enabled, `IrrepsMapFourierBLact._needs_refresh` treats an `fts_out`
+without autograd history as stale and recomputes it, which silently overwrote injected vectors (the fused-map
+builder measures under `no_grad` and never hit this). Injected vectors now carry the live `fts_out`'s history
+(`v + 0 · fts_out`).
+
+**Measurement.** `tied_breaking.breaking_fraction` / `util.layer_breaking_fractions(model)`: `‖K − K₀‖ / ‖K‖`
+per learnt layer, tied or not, saved in the point scripts' run stats (`breaking_fraction`).
+
+**Tests** (`test_tied_breaking.py`, fused maps on and off; R2Conv O(2) / SO(2), R3Conv O(3), Linear O(3),
+R3PointConv O(3)): unchanged when off (≤ 2e-7); `K = K₀` at uniform λ, tied or not; homogeneous in the weights;
+multiplying the breaking-only weights by 10 raises the untied breaking fraction from 0.14–0.86 to 0.82–0.998
+and leaves the tied one unchanged (third decimal); gradients reach weights and λ; a point network trains and is
+unchanged by tying at the uniform start (8e-7).
+
+**Choosing α.** With a moderate random λ perturbation (0.2 on `fts_in`, square), α = 0.5 already gives breaking
+fractions of 0.85–0.90, so α ∈ {0.1, 0.5} are compared.
+
+**Experiments** (in progress): conv, 4 channels, the recipe (square, PD, nesting, warm-up 10), tilt / chiral /
+ModelNet10-z, untied vs α = 0.1 vs α = 0.5, two seeds (lists `analysis/lists/tb_*.txt`, run from this worktree
+with `REPO_DIR`), then the calibration yardstick (`analysis/full_runs/calibration.py` with
+`PARTIAL_ESCNN_REPO` pointing here): task accuracy, cost (`bench_tied.py`), and whether λ's e(h) matches the
+network's f(h) and the task's g(h), next to the weight-measured breaking fractions.

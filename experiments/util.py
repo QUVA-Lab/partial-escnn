@@ -247,8 +247,8 @@ EQ_SUBGROUPS = {
 def configure_likelihood(config):
     """Set escnn2.kernels.irreps_mapping's module switches from a run's config (before the
     model is built): LIKELIHOOD (--likelihood), KL_ESTIMATOR (--legacy_kl) and SUBGROUP
-    (--eq_subgroup, --eq_axis), SUBGROUP_LAYERS (--eq_subgroup_layers) and POSITIVE_DEFINITE (--pd). Training scripts and the analysis
-    call this alike."""
+    (--eq_subgroup, --eq_axis), SUBGROUP_LAYERS (--eq_subgroup_layers), POSITIVE_DEFINITE (--pd) and
+    escnn2.tied_breaking.TIED_BREAKING (--tied_breaking). Training scripts and the analysis call this alike."""
     import ast
     import escnn2.kernels.irreps_mapping as irreps_mapping
     get = (lambda k, d=None: config.get(k, d)) if isinstance(config, dict) else (lambda k, d=None: getattr(config, k, d))
@@ -264,6 +264,31 @@ def configure_likelihood(config):
         irreps_mapping.SUBGROUP = (sg_id, get("eq_axis", "z") or "z")
     n = get("eq_subgroup_layers", None)
     irreps_mapping.SUBGROUP_LAYERS = int(n) if n is not None else None
+    import escnn2.tied_breaking as tied_breaking
+    alpha = get("tied_breaking", None)
+    tied_breaking.TIED_BREAKING = float(alpha) if alpha is not None else None
+
+
+def layer_breaking_fractions(model) -> dict:
+    """``||K - K_0|| / ||K||`` per learnable layer (tied or not; escnn2.tied_breaking): how much of each
+    kernel is symmetry breaking, measured from the weights, to compare with what the likelihoods say."""
+    import escnn2.tied_breaking as tb
+    from escnn2.basissampler_blocks import BlocksBasisSampler
+    from escnn2.linear import Linear
+    from escnn2.rd_convolution import _RdConv
+    out = {}
+    for name, m in model.named_modules():
+        if isinstance(m, _RdConv) and isinstance(getattr(m, "basisexpansion", None), BlocksBasisSampler):
+            fn = lambda m=m: m.basisexpansion(m.weights, m.grid.type(m.weights.dtype).to(m.weights.device))  # noqa: E731
+        elif isinstance(m, Linear) and isinstance(getattr(m, "basisexpansion", None), BlocksBasisSampler):
+            fn = lambda m=m: m.basisexpansion(m.weights, m._point)  # noqa: E731
+        elif hasattr(m, "basissampler") and hasattr(m, "expand_probe_filter") and isinstance(m.basissampler, BlocksBasisSampler):
+            fn = lambda m=m: m.basissampler.expand_on_probe(m.weights)  # noqa: E731
+        else:
+            continue
+        if tb._maps(m):
+            out[name] = tb.breaking_fraction(m, fn)
+    return out
 
 
 def head_norm_of(config) -> str:

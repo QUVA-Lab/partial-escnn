@@ -231,6 +231,10 @@ def main():
     p.add_argument("-align", "--alignment_loss", type=float, default=0.0)
     p.add_argument("--likelihood", default="square", choices=["grid", "quadrature", "smoothed", "square", "sos"])
     p.add_argument("--pd", action="store_true", help="positive-definite likelihoods (irreps_mapping.POSITIVE_DEFINITE)")
+    p.add_argument("--tied_breaking", type=float, default=None, metavar="ALPHA",
+                   help="tie the size of each learnt layer's symmetry breaking to its equivariant part (breaking = ALPHA "
+                        "||K_0|| x a lambda-weighted direction), so the likelihood is the only gate on it "
+                        "(escnn2.tied_breaking; benchmarks/README.md section 24)")
     p.add_argument("--legacy_kl", action="store_true")
     p.add_argument("--nest", type=float, default=0.0, help="weight of the nesting loss (util.get_nesting_loss; O2/SO2)")
     p.add_argument("--nest_k", type=int, default=4)

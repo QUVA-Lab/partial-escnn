@@ -16,7 +16,7 @@ RUNS=/gpfs/work3/1/hpmlprjs/partial_escnn/runs
 source /home/larsve/projects/thesis_venv/bin/activate
 export PYTHONPATH=/gpfs/work3/1/hpmlprjs/partial_escnn/analysis/pylib${PYTHONPATH:+:$PYTHONPATH}
 export OMP_NUM_THREADS=$(( ${SLURM_CPUS_PER_TASK:-16} / PARALLEL ))
-cd /gpfs/work3/1/hpmlprjs/partial_escnn/partial-escnn/experiments
+cd ${REPO_DIR:-/gpfs/work3/1/hpmlprjs/partial_escnn/partial-escnn}/experiments
 WORKERS=$(( ${SLURM_CPUS_PER_TASK:-16} / PARALLEL - 1 ))
 run() {
     local name=$1 script=$2; shift 2
