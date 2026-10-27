@@ -48,7 +48,7 @@ def _expand(linear: Linear) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
 
 class GridEquiformerBlock(EquivariantModule):
     def __init__(self, in_type: FieldType, kernel_size: int = 3, heads: int = 4, ffn_fields: Optional[int] = None,
-                 act_L: int = 1, checkpoint: bool = False, layer_id: Optional[int] = None,
+                 act_L: int = 1, checkpoint: bool = False, attention_form: str = "input", layer_id: Optional[int] = None,
                  learnable_eq: bool = False, normalise_basis: bool = True, **conv_kwargs):
         """
         Args:
@@ -58,6 +58,7 @@ class GridEquiformerBlock(EquivariantModule):
             ffn_fields: gated fields of the feed-forward's hidden layer (default: ``len(in_type)``)
             act_L: band limit of the hidden gated fields
             checkpoint: recompute the attention in the backward pass (memory)
+            attention_form: the attention's ``form`` ("keys", "input", "auto"; :class:`GridAttention`)
             layer_id, learnable_eq, normalise_basis: shared by all steerable layers of the block
             conv_kwargs: further arguments of the attention's filters (``L``, ``L_out``, ...)
         """
@@ -69,7 +70,7 @@ class GridEquiformerBlock(EquivariantModule):
         heads = heads if len(in_type) % heads == 0 else 1
         self.norm1 = EquivariantLayerNorm(in_type)
         self.attn = GridAttention(R2Conv if dim == 2 else R3Conv, in_type, in_type, kernel_size, heads=heads,
-                                  checkpoint=checkpoint, layer_id=layer_id, learnable_eq=learnable_eq,
+                                  checkpoint=checkpoint, form=attention_form, layer_id=layer_id, learnable_eq=learnable_eq,
                                   normalise_basis=normalise_basis, **conv_kwargs)
         lid = self.attn.layer_id
         mapping = {k: conv_kwargs[k] for k in ("L", "L_out") if k in conv_kwargs}

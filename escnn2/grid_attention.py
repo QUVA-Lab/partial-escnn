@@ -57,15 +57,24 @@ def _uniform_width(head_of: torch.Tensor, heads: int) -> int:
 
 def _attend(x: torch.Tensor, q: torch.Tensor, Fk: torch.Tensor, Fv: torch.Tensor,
             head_of_k: torch.Tensor, head_of_v: torch.Tensor, heads: int, k: int,
-            dk: int = 0, dv: int = 0, offsets: Optional[Tuple[Tuple[int, ...], ...]] = None) -> torch.Tensor:
-    """The attention core: ``x (B, I, *S)``, ``q (B, K, *S)``, filters ``(K|O, I, k, ...)``;
+            dk: int = 0, dv: int = 0, offsets: Optional[Tuple[Tuple[int, ...], ...]] = None,
+            input_keys: bool = False, input_values: bool = False) -> torch.Tensor:
+    r"""The attention core: ``x (B, I, *S)``, ``q (B, K, *S)``, filters ``(K|O, I, k, ...)``;
     returns ``(B, O, *S)`` without bias. The ``k^d`` shifted copies of the input are gathered once
     (``(n, I, B·|S|)``), and keys and values of all offsets come from one batched matrix product
     each (batch = offset). With ``dk``/``dv`` (channels per head of keys / values, when equal for
     all heads) the per-head sums and the weighting of the values are views and broadcasts over
     all offsets at once; otherwise (heads of unequal width) a scatter over the channels and a loop
     over the offsets. ``offsets``: the window's offsets (default: all ``k^d``, computed here --
-    the layers pass them precomputed, as ``itertools.product`` breaks a ``torch.compile`` graph)."""
+    the layers pass them precomputed, as ``itertools.product`` breaks a ``torch.compile`` graph).
+
+    ``input_keys`` / ``input_values`` (equal head widths only): contract the filters on the other side
+    instead of forming keys / values per offset. Logits: :math:`q_i^\top K(\delta) x_{i+\delta} =
+    (K(\delta)^\top q_i)^\top x_{i+\delta}`, i.e. a per-offset, per-head query of the input width
+    (``(heads, n, I, B·|S|)`` instead of keys ``(n, K, B·|S|)``); output: :math:`\sum_\delta K_V(\delta)
+    (\alpha_{i\delta} x_{i+\delta})`, i.e. the weighted inputs ``(heads, n·I, B·|S|)`` times one matrix
+    per head instead of values ``(n, O, B·|S|)``. Cheaper where ``heads · I`` is below ``K`` / ``O``
+    (narrow inputs, e.g. the first layer)."""
     d = x.dim() - 2
     B, I = x.shape[:2]
     S = tuple(x.shape[2:])
@@ -77,14 +86,26 @@ def _attend(x: torch.Tensor, q: torch.Tensor, Fk: torch.Tensor, Fv: torch.Tensor
     X = X.view(n, I, -1)                                                                  # (n, I, B|S|)
     Kn = Fk.reshape(Fk.shape[0], I, n).permute(2, 0, 1)                                   # (n, K, I)
     Vn = Fv.reshape(Fv.shape[0], I, n).permute(2, 0, 1)                                   # (n, O, I)
-    keys = torch.bmm(Kn, X)                                                               # (n, K, B|S|)
-    vals = torch.bmm(Vn, X)                                                               # (n, O, B|S|)
     qf = q.transpose(0, 1).reshape(q.shape[1], -1)                                        # (K, B|S|)
     if dk and dv:
-        dots = (keys.view(n, heads, dk, -1) * qf.view(1, heads, dk, -1)).sum(2)          # (n, heads, B|S|)
+        if input_keys:
+            A = Kn.reshape(n, heads, dk, I).permute(1, 0, 3, 2).reshape(heads, n * I, dk)
+            G = torch.bmm(A, qf.view(heads, dk, -1)).view(heads, n, I, -1)               # (heads, n, I, B|S|)
+            dots = (G * X.unsqueeze(0)).sum(2).transpose(0, 1)                          # (n, heads, B|S|)
+        else:
+            keys = torch.bmm(Kn, X)                                                       # (n, K, B|S|)
+            dots = (keys.view(n, heads, dk, -1) * qf.view(1, heads, dk, -1)).sum(2)      # (n, heads, B|S|)
         alpha = torch.softmax(dots.float() / dk ** 0.5, dim=0).to(x.dtype)
-        out = (vals.view(n, heads, dv, -1) * alpha.unsqueeze(2)).sum(0)                  # (heads, dv, B|S|)
-        return out.view(-1, B, *S).transpose(0, 1)
+        if input_values:
+            Y = alpha.transpose(0, 1).contiguous().unsqueeze(2) * X.unsqueeze(0)          # (heads, n, I, B|S|)
+            Vh = Vn.reshape(n, heads, dv, I).permute(1, 2, 0, 3).reshape(heads, dv, n * I)
+            out = torch.bmm(Vh, Y.reshape(heads, n * I, -1))                              # (heads, dv, B|S|)
+        else:
+            vals = torch.bmm(Vn, X)                                                       # (n, O, B|S|)
+            out = (vals.view(n, heads, dv, -1) * alpha.unsqueeze(2)).sum(0)              # (heads, dv, B|S|)
+        return out.reshape(-1, B, *S).transpose(0, 1)
+    keys = torch.bmm(Kn, X)                                                               # (n, K, B|S|)
+    vals = torch.bmm(Vn, X)                                                               # (n, O, B|S|)
     dots = torch.zeros((n, heads, keys.shape[-1]), dtype=keys.dtype, device=keys.device).index_add(1, head_of_k, keys * qf)
     k_dims = torch.bincount(head_of_k, minlength=heads).to(dots.dtype)
     alpha = torch.softmax(dots.float() / k_dims.sqrt().view(1, heads, 1), dim=0).to(x.dtype)
@@ -97,7 +118,7 @@ def _attend(x: torch.Tensor, q: torch.Tensor, Fk: torch.Tensor, Fv: torch.Tensor
 class GridAttention(EquivariantModule):
     def __init__(self, conv_cls, in_type: FieldType, out_type: FieldType, kernel_size: int = 3,
                  key_type: Optional[FieldType] = None, heads: int = 1, checkpoint: bool = False,
-                 **conv_kwargs):
+                 form: str = "input", **conv_kwargs):
         """
         Args:
             conv_cls: :class:`R2Conv` or :class:`R3Conv`
@@ -106,6 +127,11 @@ class GridAttention(EquivariantModule):
             key_type: field type of queries and keys (default ``out_type``)
             heads: attention heads (each takes whole fields of the key and output types)
             checkpoint: recompute keys, values and attention in the backward pass
+            form: "input" (default: contract the filters with the query and with the weighted inputs;
+                    see :func:`_attend`), "keys" (form keys and values per offset) or "auto" (per side,
+                    whichever has the smaller intermediate: "input" where ``heads · I`` < ``K`` / ``O``).
+                    "input" is the fastest and most frugal everywhere once the core is compiled (2D windows
+                    3-7, 3D windows 3-5; benchmarks/README.md section 23), even where its intermediate is larger
             conv_kwargs: passed to the three convolutions (``learnable_eq``, ``layer_id``, ``L``,
                     ``L_out``, ...); they share the ``layer_id`` and so one learnt likelihood
         """
@@ -124,6 +150,10 @@ class GridAttention(EquivariantModule):
         self.register_buffer("head_of_v", _head_index(out_type, heads), persistent=False)
         self.dk, self.dv = _uniform_width(self.head_of_k, heads), _uniform_width(self.head_of_v, heads)
         self.offsets = tuple(itertools.product(range(kernel_size), repeat=in_type.gspace.dimensionality))
+        assert form in ("keys", "input", "auto"), form
+        auto = form == "auto"
+        self.input_keys = form == "input" or (auto and heads * in_type.size < self.key_type.size)
+        self.input_values = form == "input" or (auto and heads * in_type.size < out_type.size)
         self._core = self.core
 
     @staticmethod
@@ -147,7 +177,7 @@ class GridAttention(EquivariantModule):
         conv = F.conv2d if x.dim() == 4 else F.conv3d
         q = conv(x, Fq, padding=self.kernel_size // 2)
         args = (x, q, Fk.to(q.dtype), Fv.to(q.dtype), self.head_of_k, self.head_of_v, self.heads, self.kernel_size,
-                self.dk, self.dv, self.offsets)
+                self.dk, self.dv, self.offsets, self.input_keys, self.input_values)
         if self.checkpoint and torch.is_grad_enabled():
             out = torch_checkpoint(_attend, *args, use_reentrant=False)
         else:
@@ -172,13 +202,15 @@ class R2Attention(GridAttention):
     """:class:`GridAttention` on 2D grids (:class:`R2Conv` filters)."""
 
     def __init__(self, in_type: FieldType, out_type: FieldType, kernel_size: int = 3,
-                 key_type: Optional[FieldType] = None, heads: int = 1, checkpoint: bool = False, **conv_kwargs):
-        super().__init__(R2Conv, in_type, out_type, kernel_size, key_type, heads, checkpoint, **conv_kwargs)
+                 key_type: Optional[FieldType] = None, heads: int = 1, checkpoint: bool = False,
+                 form: str = "input", **conv_kwargs):
+        super().__init__(R2Conv, in_type, out_type, kernel_size, key_type, heads, checkpoint, form, **conv_kwargs)
 
 
 class R3Attention(GridAttention):
     """:class:`GridAttention` on 3D grids (:class:`R3Conv` filters)."""
 
     def __init__(self, in_type: FieldType, out_type: FieldType, kernel_size: int = 3,
-                 key_type: Optional[FieldType] = None, heads: int = 1, checkpoint: bool = False, **conv_kwargs):
-        super().__init__(R3Conv, in_type, out_type, kernel_size, key_type, heads, checkpoint, **conv_kwargs)
+                 key_type: Optional[FieldType] = None, heads: int = 1, checkpoint: bool = False,
+                 form: str = "input", **conv_kwargs):
+        super().__init__(R3Conv, in_type, out_type, kernel_size, key_type, heads, checkpoint, form, **conv_kwargs)

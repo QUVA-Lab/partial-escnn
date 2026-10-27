@@ -4,7 +4,9 @@
     python test_grid_attention.py
 
 1. the 2D layer equals a direct per-pixel reference (unfolded windows, per-head softmax), with
-   heads of equal width (views over all offsets) and of unequal width (the fallback)
+   heads of equal width (views over all offsets) and of unequal width (the fallback); windows 3 and 5;
+   both forms (keys and values per offset, or the filters contracted with query and weighted inputs),
+   which also give the same gradients
 2. equivariance under the grid's symmetries (90-degree rotations, mirrors / the inversion):
    exact for fixed layers and for learnable ones at the uniform start; 2D O(2), SO(2), 3D O(3), SO(3)
 3. a non-uniform learnt likelihood breaks it (the relaxation works)
@@ -58,8 +60,8 @@ def randomise(layer, scale=0.2):
             _RECOMPUTE_FT[m] = True
 
 
-def make(cls, in_t, out_t, learn, heads=2, checkpoint=False):
-    return cls(in_t, out_t, kernel_size=3, heads=heads, checkpoint=checkpoint,
+def make(cls, in_t, out_t, learn, heads=2, checkpoint=False, kernel_size=3, form="auto"):
+    return cls(in_t, out_t, kernel_size=kernel_size, heads=heads, checkpoint=checkpoint, form=form,
                learnable_eq=learn, layer_id=lid(), L=2, L_out=4)
 
 
@@ -100,12 +102,29 @@ def run(chk, name, gs, dim, elements):
     x = GeometricTensor(torch.randn((2, in_t.size) + size), in_t)
 
     if dim == 2:
-        layer = make(cls, in_t, out_t, True)
-        randomise(layer)
-        err = float((layer(x).tensor - reference_2d(layer, x)).abs().max() / reference_2d(layer, x).abs().max())
-        chk(err < 1e-5, "1. equals the direct per-pixel reference", f"{err:.1e}")
+        for ks in (3, 5):
+            for form in ("keys", "input"):
+                layer = make(cls, in_t, out_t, True, kernel_size=ks, form=form)
+                randomise(layer)
+                err = float((layer(x).tensor - reference_2d(layer, x)).abs().max() / reference_2d(layer, x).abs().max())
+                chk(err < 1e-5, f"1. equals the direct per-pixel reference (window {ks}, form {form})", f"{err:.1e}")
+                if ks == 3:
+                    layer.zero_grad()
+                    layer(x).tensor.square().sum().backward()
+                    grads = {nm: p.grad.clone() for nm, p in layer.named_parameters() if p.grad is not None}
+                    if form == "keys":
+                        ref_grads, ref_layer = grads, layer
+                    else:   # same parameters in both forms: copy the "keys" layer's and compare gradients
+                        layer.load_state_dict(ref_layer.state_dict())
+                        for m in maps_of(layer):
+                            _RECOMPUTE_FT[m] = True
+                        layer.zero_grad()
+                        layer(x).tensor.square().sum().backward()
+                        err = max(float((p.grad - ref_grads[nm]).abs().max() / ref_grads[nm].abs().max().clamp(min=1e-12))
+                                  for nm, p in layer.named_parameters() if p.grad is not None)
+                        chk(err < 1e-4, "1. form input: same gradients as form keys", f"{err:.1e}")
         uneven = FieldType(gs, [gs.trivial_repr] + vec * 3)          # heads of 1 + 2 and 2 + 2 channels
-        layer = make(cls, in_t, uneven, True)
+        layer = make(cls, in_t, uneven, True, form="input")       # unequal widths: always the fallback
         randomise(layer)
         assert not layer.dk and not layer.dv
         err = float((layer(x).tensor - reference_2d(layer, x)).abs().max() / reference_2d(layer, x).abs().max())

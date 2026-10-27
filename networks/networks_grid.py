@@ -38,7 +38,7 @@ class SteerableGridNet(torch.nn.Module):
                  channels: int = 8, stages: int = 3, layer: str = "conv", heads: int = 4, kernel_size: int = 3,
                  act_L: int = 1, final_channels: int = 64, learn_eq: bool = False, one_eq: bool = False,
                  L_in: int = 2, L_out: int = 4, normalise_basis: bool = True, iteration: int = 0,
-                 dropout: float = 0.3, checkpoint: bool = True, blocks: int = 1):
+                 dropout: float = 0.3, checkpoint: bool = True, blocks: int = 1, attention_form: str = "input"):
         """
         Args:
             dim: 2 (images) or 3 (volumes)
@@ -57,6 +57,8 @@ class SteerableGridNet(torch.nn.Module):
             dropout: in the head
             checkpoint: recompute attention in the backward pass (memory)
             blocks: Equiformer blocks per stage (``layer="equiformer"``)
+            attention_form: how the attention layers contract their filters ("keys", "input", "auto";
+                    escnn2.grid_attention.GridAttention)
         """
         super().__init__()
         assert layer in ("conv", "attention", "equiformer"), layer
@@ -66,6 +68,7 @@ class SteerableGridNet(torch.nn.Module):
         self.attn_cls = R2Attention if dim == 2 else R3Attention
         self.layer_kind, self.heads, self.k, self.act_L = layer, heads, kernel_size, act_L
         self.checkpoint = checkpoint
+        self.attention_form = attention_form
         self._layer = 0
         one = bool(one_eq)
         self._id = lambda i: i * (not one) + 100 * iteration  # noqa: E731
@@ -102,12 +105,13 @@ class SteerableGridNet(torch.nn.Module):
         if self.layer_kind == "conv":
             return self.conv_cls(in_type, out_type, self.k, padding=self.k // 2, layer_id=self._next_id(), **self._kw)
         heads = self.heads if len(out_type) % self.heads == 0 else 1
-        return self.attn_cls(in_type, out_type, kernel_size=self.k, heads=heads, checkpoint=self.checkpoint,
+        return self.attn_cls(in_type, out_type, kernel_size=self.k, heads=heads, checkpoint=self.checkpoint, form=self.attention_form,
                              layer_id=self._next_id(), **self._kw)
 
     def transformer_block(self, t: FieldType) -> GridEquiformerBlock:
         """An Equiformer-style block on a stage's output (``layer="equiformer"``), next layer id."""
         return GridEquiformerBlock(t, kernel_size=self.k, heads=self.heads, act_L=self.act_L, checkpoint=self.checkpoint,
+                                   attention_form=self.attention_form,
                                    layer_id=self._next_id(), **self._kw)
 
     def compile_cores(self, **compile_kwargs) -> None:
