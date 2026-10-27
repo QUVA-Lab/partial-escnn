@@ -2486,11 +2486,53 @@ multiplying the breaking-only weights by 10 raises the untied breaking fraction 
 and leaves the tied one unchanged (third decimal); gradients reach weights and λ; a point network trains and is
 unchanged by tying at the uniform start (8e-7).
 
-**Choosing α.** With a moderate random λ perturbation (0.2 on `fts_in`, square), α = 0.5 already gives breaking
-fractions of 0.85–0.90, so α ∈ {0.1, 0.5} are compared.
+**Batched expansions** (`TIED_BATCHED`, default on). The equivariant part and the probe kernels are linear in
+the injected coefficients, so they are one expansion vmapped (`torch.func.vmap`) over the `1 + P` vectors; if an
+operation in the expansion is not vmappable it falls back to one by one with a warning (`test_tied_breaking.py`
+9. checks batched = one by one and that vmap really ran). Two changes made the expansion vmappable:
+`irreps_mapping._NO_REFRESH` (maps with an injected `fts_out` are never refreshed; a vmapped tensor cannot carry
+the autograd-history trick) and the block assembly in `BlocksBasisSampler` allocating its filter with
+`zeros_like` from the first block (so it is batched under vmap; identical otherwise).
 
-**Experiments** (in progress): conv, 4 channels, the recipe (square, PD, nesting, warm-up 10), tilt / chiral /
-ModelNet10-z, untied vs α = 0.1 vs α = 0.5, two seeds (lists `analysis/lists/tb_*.txt`, run from this worktree
-with `REPO_DIR`), then the calibration yardstick (`analysis/full_runs/calibration.py` with
-`PARTIAL_ESCNN_REPO` pointing here): task accuracy, cost (`bench_tied.py`), and whether λ's e(h) matches the
-network's f(h) and the task's g(h), next to the weight-measured breaking fractions.
+Cost (A100, bf16 training steps, `bench_tied.py`; tied α = 0.1):
+
+| | untied | tied, one by one | tied, batched |
+|---|---|---|---|
+| point conv (32 × 1024 points) | 39 ms | ×1.72 | ×1.28 |
+| point attention | 68 ms | ×1.92 | ×1.41 |
+| grid conv 2D (56², batch 128) | 22 ms | ×1.67 | ×1.32 |
+| grid conv 3D (28³, batch 8) | 31 ms | ×1.53 | ×1.23 |
+| ViT (128², batch 64) | 110 ms | ×2.54 | ×1.78 |
+
+Memory +0.2–0.6 GB with batching.
+
+**Two bugs found by the first runs** (both fixed, both tested):
+1. `_RdPointConv.train(False)` cached its probe filter by calling the expansion directly, bypassing the tying, so
+   evaluation ran untied filters for networks trained tied: test accuracy collapsed after the warm-up (ModelNet10-z
+   0.82 → 0.15) while training accuracy kept rising. The saved models were fine (training used the tied
+   filters); re-evaluated with the fix. Test 7: eval mode uses the same kernel as training, every layer kind.
+2. A kernel that is exactly zero (the ViT's zero-initialised position kernel) gave a 0/0 = NaN gradient through
+   `‖K₀‖` and `n(w)` (escnn's batch norm then asserts); the norms are ε-smoothed now. Test 8.
+
+**Choosing α.** With a moderate random λ perturbation (0.2 on `fts_in`, square), α = 0.5 already gives breaking
+fractions of 0.85–0.90, so α ∈ {0.1, 0.5} were compared.
+
+**Results** (conv, 4 channels, the recipe: square, PD, nesting, warm-up 10; two seeds; lists
+`analysis/lists/tb_*.txt`; accuracy of the final model and the calibration yardstick, `analysis/cal/tb_*.json`):
+
+| | untied | tied α = 0.1 | tied α = 0.5 |
+|---|---|---|---|
+| tilt: accuracy | 0.992 | 0.992 | 0.990 |
+| tilt: r(e, f) / r(e, g) / gap_e | 0.49 / 0.23 / 0.22 | 0.62 / 0.34 / 0.51 | 0.49 / 0.23 / 0.28 |
+| chiral: accuracy | 0.920 (0.953, 0.887) | 0.916 | 0.936 |
+| chiral: r(e, f) / mean abs(e − f) / r(e, g) | 0.32 / 0.45 / 0.26 | 0.52 / 0.27 / 0.47 | 0.48 / 0.25 / 0.43 |
+| ModelNet10-z: accuracy | 0.875 | 0.865 | 0.890 |
+| ModelNet10-z: r(e, f) / mean abs(e − f) / gap_e | 0.68 / 0.18 / 0.48 | 0.68 / 0.16 / 0.54 | 0.61 / 0.18 / 0.41 |
+
+- Accuracy is unchanged within seed noise.
+- λ follows the network and the task better when tied, most clearly on chiral and at α = 0.1. One untied chiral
+  seed shows the failure mode the tying removes: λ claims nearly complete breaking (mean e 0.11) while the network
+  keeps 0.75 (ratio 3.6).
+- On tilt, tied λ prefers rotations about z more strongly (gap_e 0.51 against 0.22), the task's symmetry.
+- ModelNet10-z, where λ was already calibrated, barely changes.
+- Two seeds: moderate evidence. Recommended setting so far: `--tied_breaking 0.1` when λ is to be read.
