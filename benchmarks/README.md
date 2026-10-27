@@ -2238,3 +2238,60 @@ validation; 3D: 6 datasets, learnt two seeds and fixed one; 2D: OrganA and Path)
 The normalised basis is mildly better (per dataset noisy: Organ3D +4.8, Adrenal +5.5, Synapse +2.8,
 Nodule −1.4 to −2.1, Fracture and Vessel mixed). The conclusions stand: learnt far above fixed on
 OrganMNIST3D (0.92 vs 0.52) and OrganAMNIST (0.82 vs 0.66), fixed still best on PathMNIST.
+
+## 21. Equivariant transformers with a learnable degree of equivariance (branch `equivariant_transformers`)
+
+Three attention layers built on escnn2's steerable filters. In each, query, key and value kernels share
+one `layer_id`, so each layer learns one likelihood λ. At uniform λ the kernels are equivariant, dot
+products between fields of the same type are invariant, and the attention weights are invariant; a
+non-uniform λ relaxes the kernels and, through them, the attention. Full write-up with all numbers:
+the "Learnt-Equivariance Transformers" report (`analysis/transformers/`, built by `collect.py` and
+`build_report.py`).
+
+**Layers.**
+- `escnn2/pointconv/point_attention.py`: `R3PointAttention` / `R2PointAttention` (SE(3)-Transformer
+  style; dot-product or MLP attention, `--arch attention`). Per-edge keys and values come from one sparse
+  matrix of edge harmonics (`factorised.edge_messages`), with no per-edge filters. `DepthwisePointKernel`:
+  one steerable kernel per field from a shared field-to-field basis (batched expansion).
+- `escnn2/pointconv/equiformer.py`: `EquiformerBlock` after Equiformer v1 (equivariant layer norm, MLP
+  attention with depthwise kernels plus steerable linear maps, gated feed-forward, pre-norm residual;
+  one λ per block; gated instead of S² activation, which leaks equivariance). `--arch equiformer` adds
+  `--blocks` blocks per encoder level on the downsampled centres.
+- `escnn2/grid_attention.py`: `R2Attention` / `R3Attention`, local self-attention over a k^d window from
+  the taps of the convolution's own filters, so it is equivariant exactly where the convolution is.
+  `networks/networks_grid.py::SteerableGridNet` (`--net gridconv|gridattention` in the 2D scripts).
+
+**Tests** (all pass): `test_point_attention.py` (factorised = per-edge reference 2e-7; equivariance
+≤ 5e-7 at uniform λ, relaxed 0.13–0.89 otherwise; shared λ; gradients; bipartite edges),
+`test_equiformer.py` (layer norm, MLP and depthwise attention, block, whole network invariant to 1e-6),
+`test_grid_attention.py` (per-pixel reference; 90° rotations and mirrors in O(2), SO(2), O(3), SO(3);
+checkpointing; whole networks), `test_linear.py`.
+
+**Cost** (A100, bf16 training steps; `bench_point_attention.py`, `bench_grid_attention.py`): learnt vs
+fixed 1.0–1.6× the time but 6–29× the parameters (the learnable basis is larger). Attention vs
+convolution: 1.8× on point clouds, 6× on 56² images, 9.5× on 28³ volumes (3D attention needs a whole
+A100 at batch 32). Point-cloud Equiformer runs leave the GPU mostly idle (108 W of 400 W, memory bus
+8–14% busy: launch-bound), so pack more runs per GPU. `torch.compile` (`bench_compile.py`) does not help:
+459 graphs / 458 graph breaks (escnn's Python bookkeeping, data-dependent shapes, torch_cluster
+kernels, which are marked `torch.compiler.disable`), 9 minutes to compile, steps 1.7× slower.
+
+**Results** (best test accuracy, two seeds; learnt = the recommended recipe with `square`):
+
+| task | fixed O(3): conv / attention / Equiformer | learnt: conv / attention / Equiformer |
+|---|---|---|
+| tilt | 0.35 / 0.36 / 0.35 | 0.99 / 1.00 / 1.00 |
+| chiral | 0.53 / 0.52 / 0.51 | 0.81 / 1.00 / 1.00 |
+| ModelNet10-z | 0.77 / 0.84 / 0.87 | 0.90 / 0.90 / 0.91 |
+| OrganMNIST3D (grid) | 0.70 / 0.66 / – | 0.91 / 0.92 / – |
+| NoduleMNIST3D (grid) | 0.86 / 0.83 / – | 0.85 / 0.85 / – |
+
+- Learnt beats fixed where the task needs symmetry breaking, for all layers; fixed O(3) cannot solve
+  tilt or chiral at any width (16-channel fixed controls, about half the learnt networks' parameters,
+  stay at chance; on ModelNet10-z they close part of the gap: 13 → 8 points for conv, 5 → 1.7 for attention).
+- Attention and Equiformer solve chiral in every seed; learnt convolutions are unstable there (five runs
+  of one configuration: 0.95, 0.94, 0.95, 0.92, 0.69; GPU training is not bit-reproducible).
+- Calibration: on ModelNet10-z λ is calibrated for every layer (|e − f| 0.15–0.19, z preference kept);
+  on chiral attention lets λ overstate the breaking (mean e 0.28 against the network's 0.79); on tilt λ
+  lacks the task's shape for every layer, as for convolutions.
+- Double MNIST in `SteerableGridNet` (attention 15–27 points ahead of convolution) mostly measures that
+  network's limits: it ends in a global mean, so digit positions are lost (the SteerableCNN reaches 0.91).
