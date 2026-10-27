@@ -23,28 +23,33 @@ individually would forbid their breaking.
 
 Implementation: the layer's own expansion is evaluated with injected coefficient vectors
 (``fused_basis._inject_fts_out``, as the fused maps are measured), so it works for every expansion path
-(basis-level, coefficient-level and direct-sum fusion, and the unfused one): ``2 + P`` expansions per
-forward pass; with the fused maps each is one GEMM. Hooked into ``_RdConv.expand_parameters`` (R2Conv,
+(basis-level, coefficient-level and direct-sum fusion, and the unfused one): the kernel itself plus one
+expansion vectorised with ``torch.func.vmap`` over the ``1 + P`` coefficient vectors of the equivariant part
+and the probes (``TIED_BATCHED``; falls back to ``2 + P`` separate expansions if vmap fails). Hooked into ``_RdConv.expand_parameters`` (R2Conv,
 R3Conv and the grid attention layers), ``Linear.expand_parameters`` and the point convolutions'
 ``expand_probe_filter`` (point attention). Not into ``DepthwisePointKernel`` or the implicit kernels.
 
 :func:`breaking_fraction` measures :math:`\|K - K_0\| / \|K\|` for any learnable layer, tied or not.
 """
 
-from contextlib import ExitStack
+import warnings
+from contextlib import ExitStack, contextmanager
 from typing import Callable, List, Optional
 
 import torch
 
 from .fused_basis import _inject_fts_out, _materialise_fts_out, collect_irrepmaps
+from .kernels.irreps_mapping import _NO_REFRESH
 
-__all__ = ["TIED_BREAKING", "TIED_PROBES", "tied", "breaking_fraction"]
+__all__ = ["TIED_BREAKING", "TIED_PROBES", "TIED_BATCHED", "tied", "breaking_fraction"]
 
 # None: off (the original layers). A float alpha: tie the breaking to alpha ||K_0||.
 TIED_BREAKING: Optional[float] = None
 # Number of fixed probe vectors for n(w).
 TIED_PROBES: int = 4
 _EPS = 1e-24          # inside the square roots of the norms (a gradient at zero kernels)
+# Evaluate the equivariant part and the probes in one torch.func.vmap'ed expansion (False: one by one).
+TIED_BATCHED: bool = True
 
 
 def _maps(module: torch.nn.Module):
@@ -84,17 +89,42 @@ def _probes(module, maps, n: int):
     return out
 
 
-def _evaluate(expand: Callable[[], torch.Tensor], maps, vecs) -> torch.Tensor:
-    """``expand()`` with each map's ``fts_out`` replaced by a constant vector. The vectors are given the live
-    ``fts_out``'s autograd history (``v + 0 * fts_out``, same value): with gradients enabled,
-    ``IrrepsMapFourierBLact._needs_refresh`` would otherwise treat a history-less ``fts_out`` as stale and
-    recompute it, overwriting the injected vector."""
-    live = [im.fts_out for im in maps]
+@contextmanager
+def _injected(maps, vecs):
+    """Each map's ``fts_out`` replaced by a vector (or a vmapped batch of vectors) for the duration; the maps
+    are held in ``irreps_mapping._NO_REFRESH`` so ``_needs_refresh`` cannot overwrite the injected value (with
+    gradients enabled it would treat a vector without autograd history as stale)."""
     with ExitStack() as stack:
-        for im, v, f in zip(maps, vecs, live):
-            v = v.to(f.dtype)
-            stack.enter_context(_inject_fts_out(im, v + 0.0 * f if f.grad_fn is not None else v))
+        for im, v in zip(maps, vecs):
+            stack.enter_context(_inject_fts_out(im, v))
+            _NO_REFRESH.add(im)
+            stack.callback(_NO_REFRESH.discard, im)
+        yield
+
+
+def _evaluate(expand: Callable[[], torch.Tensor], maps, vecs) -> torch.Tensor:
+    """``expand()`` with each map's ``fts_out`` replaced by a constant vector."""
+    with _injected(maps, [v.to(im.fts_out.dtype) for im, v in zip(maps, vecs)]):
         return expand()
+
+
+def _evaluate_many(expand: Callable[[], torch.Tensor], maps, batch) -> torch.Tensor:
+    """``expand()`` for several coefficient settings at once: ``batch`` is one ``(B, F_m)`` tensor per map;
+    returns the ``B`` kernels stacked. The kernel is linear in ``fts_out``, so with ``TIED_BATCHED`` the
+    expansion runs once under ``torch.func.vmap`` over the ``B`` vectors (any expansion path is vectorised);
+    if vmap cannot handle an operation, the vectors are evaluated one by one."""
+    if TIED_BATCHED:
+        def one(*vecs):
+            with _injected(maps, vecs):
+                return expand()
+        try:
+            return torch.func.vmap(one)(*[b.to(im.fts_out.dtype) for im, b in zip(maps, batch)])
+        except Exception as e:  # noqa: BLE001 -- an unsupported op inside the expansion
+            if not getattr(_evaluate_many, "_warned", False):
+                warnings.warn(f"tied_breaking: vmap over the expansion failed ({type(e).__name__}: {e}); "
+                              "evaluating the coefficient vectors one by one")
+                _evaluate_many._warned = True
+    return torch.stack([_evaluate(expand, maps, [b[i] for b in batch]) for i in range(batch[0].shape[0])])
 
 
 def _parts(module, expand):
@@ -107,12 +137,19 @@ def _parts(module, expand):
 
 def tied(module: torch.nn.Module, expand: Callable[[], torch.Tensor]) -> torch.Tensor:
     """``expand()`` (a learnable layer's kernel), tied when ``TIED_BREAKING`` is set; unchanged otherwise or
-    for layers without a likelihood."""
+    for layers without a likelihood. The equivariant part and the probes are evaluated in one batched
+    expansion (:func:`_evaluate_many`)."""
     alpha = TIED_BREAKING
     if alpha is None or not _maps(module):
         return expand()
-    K, K0, maps = _parts(module, expand)
-    n2 = torch.stack([_evaluate(expand, maps, z).float().square().sum() for z in _probes(module, maps, TIED_PROBES)]).mean()
+    maps = _maps(module)
+    K = expand()                                                    # refreshes fts_out if needed
+    probes = _probes(module, maps, TIED_PROBES)
+    batch = [torch.stack([(im.fts_out * _trivial_mask(im, im.fts_out)).detach()] + [z[i] for z in probes])
+             for i, im in enumerate(maps)]                          # (1 + P, F_m) per map
+    Ks = _evaluate_many(expand, maps, batch)
+    K0, KP = Ks[0], Ks[1:]
+    n2 = KP.float().square().flatten(1).sum(1).mean()
     # eps-smoothed norms: a kernel that is exactly zero (e.g. a zero-initialised position kernel) would
     # otherwise give a 0/0 gradient (NaN) through ||K_0|| and n(w)
     breaking = (K - K0).float() / (n2 + _EPS).sqrt()

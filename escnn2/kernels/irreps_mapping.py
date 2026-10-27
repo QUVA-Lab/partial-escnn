@@ -20,6 +20,9 @@ import warnings
 # Irrepmaps whose normalised Fourier coefficients must be recomputed: set by the
 # backward hook on ``fts_in`` (see set_grad_flag), cleared by a refresh.
 _RECOMPUTE_FT: Dict["IrrepsMapFourierBLact", bool] = {}
+# Irrep maps whose fts_out is temporarily replaced by an injected vector (escnn2.tied_breaking):
+# _needs_refresh must not recompute (overwrite) it. Holds instances only while an injection is active.
+_NO_REFRESH: set = set()
 
 
 # Helper function to keep track of irrepmaps that have undergone backprop.
@@ -1013,6 +1016,10 @@ class IrrepsMapFourierBLact(torch.nn.Module):
             return f, elements, sphere_data
 
     def _needs_refresh(self) -> bool:
+        # escnn2.tied_breaking evaluates the expansion with injected fts_out vectors (possibly under
+        # torch.func.vmap); never refresh (overwrite) them while they are in place.
+        if self in _NO_REFRESH:
+            return False
         # The third condition guards a silent-wrong-gradient case: if fts_out was
         # last computed inside torch.no_grad() (an eval pass, a normalisation probe)
         # the dirty flag was cleared along with it, so a subsequent training forward

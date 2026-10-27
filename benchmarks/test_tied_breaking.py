@@ -18,6 +18,8 @@ basis maps on and off:
 7. eval mode uses the tied kernel too (the point convolutions cache their filter in train(False); a
    regression: the cache once bypassed the tying, so evaluation ran untied filters)
 8. a layer whose weights are all zero (e.g. a zero-initialised position kernel) has finite gradients when tied
+9. batched expansions (TIED_BATCHED: one torch.func.vmap'ed expansion for the equivariant part and the probes)
+   give the same tied kernel and gradients as one-by-one expansions, without falling back to the loop
 """
 
 import sys
@@ -174,6 +176,24 @@ def run(fused):
         else:
             print("  (4. no breaking-only weights in this layer)")
 
+        import warnings as _w
+        res = []
+        for batched in (False, True):
+            tb.TIED_BATCHED = batched
+            tb._evaluate_many._warned = False      # report every fall-back
+            m.zero_grad()
+            with _w.catch_warnings(record=True) as caught:
+                _w.simplefilter("always")
+                Kb = kernel(m)
+                Kb.square().sum().backward()
+            res.append((Kb.detach().clone(), m.weights.grad.clone(), maps_of(m)[0]._leaf().grad.clone(),
+                        any("vmap" in str(c.message) for c in caught)))
+        dK = float((res[1][0] - res[0][0]).norm() / res[0][0].norm())
+        dw = float((res[1][1] - res[0][1]).norm() / res[0][1].norm())
+        dl = float((res[1][2] - res[0][2]).norm() / res[0][2].norm().clamp_min(1e-12))
+        check(dK < 1e-5 and dw < 1e-4 and dl < 1e-4 and not res[1][3], "9. batched = one by one (kernel, grads)",
+              f"kernel {dK:.1e}, weights {dw:.1e}, lambda {dl:.1e}{', FELL BACK' if res[1][3] else ''}")
+        tb.TIED_BATCHED = True
         tb_save = tb.TIED_BREAKING
         K_train = kernel(m).detach().clone()
         m.eval()

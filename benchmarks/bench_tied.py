@@ -5,7 +5,8 @@
 
 Learnt networks with the recommended recipe (square, positive-definite, L 2 / L_out 4), bf16 training steps
 (forward, backward, Adam), median over ``--steps`` after 3 warm-up steps, peak memory; tying needs 2 + P
-expansions of each layer's kernel per step instead of 1 (P = TIED_PROBES):
+expansions of each layer's kernel per step instead of 1 (P = TIED_PROBES), or 2 with ``TIED_BATCHED`` (the
+equivariant part and the probes in one vmapped expansion; settings marked "b"):
 
 * point conv: SteerablePointNet O(3), 4 channels, 32 clouds x 1024 points (R3PointConv)
 * point attention: the same with attention layers
@@ -108,11 +109,17 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--alphas", default="none,0.1,0.5")
+    ap.add_argument("--batched", default="both", choices=["on", "off", "both"],
+                    help="tied_breaking.TIED_BATCHED for the tied settings (both: each tied alpha twice)")
     a = ap.parse_args()
+    modes = {"on": [True], "off": [False], "both": [False, True]}[a.batched]
+    settings = [("none", None)] + [(f"{al}{'b' if bt else ''}", (float(al), bt)) for al in a.alphas.split(",")
+                                   if al != "none" for bt in modes]
     for name, (make, data) in MODELS.items():
         base = None
-        for alpha in a.alphas.split(","):
-            tb.TIED_BREAKING = None if alpha == "none" else float(alpha)
+        for alpha, cfg in settings:
+            tb.TIED_BREAKING = None if cfg is None else cfg[0]
+            tb.TIED_BATCHED = True if cfg is None else cfg[1]
             try:
                 ms, mem = measure(make, data, a.steps)
             except torch.OutOfMemoryError:

@@ -435,14 +435,11 @@ class BlocksBasisSampler(torch.nn.Module, BasisManager):
 
                 if _filter is None:
                     # build the tensor which will contain the filter
-                    # this lazy strategy allows us to use expanded.dtype which is dynamically chosen by PyTorch's AMP
-                    _filter = torch.zeros(
-                        S,
-                        self._output_size,
-                        self._input_size,
-                        device=weights.device,
-                        dtype=expanded.dtype,
-                    )
+                    # this lazy strategy allows us to use expanded.dtype which is dynamically chosen by PyTorch's AMP.
+                    # Allocated from `expanded` (zeros_like) so that under torch.func.vmap (escnn2.tied_breaking's
+                    # batched expansions) it is batched too and the slice writes below are allowed.
+                    _filter = torch.zeros_like(expanded.reshape(S, -1)[:, :1]).reshape(S, 1, 1).expand(
+                        S, self._output_size, self._input_size).clone()
 
                 if self._contiguous[io_pair]:
                     _filter[
