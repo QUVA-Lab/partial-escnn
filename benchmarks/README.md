@@ -2449,6 +2449,14 @@ representation the equivariant linear map is the group average of `k W₀ k⁻¹
 gate). Its image models were found not to be rotation-invariant (patch contents are copied to every group
 element); a lifted patch embedding fixes that exactly for C4 / D4.
 
+Results (2026-10-28; width 384, 12 blocks, two seeds; tables in the fork's docs and the transformer report):
+learnt λ is the most accurate model on CIFAR-10 (D4: 0.928 against plain 0.903 and lifted D4 0.894) and
+ScanObjectNN (octahedral: 0.845 against 0.801–0.832). Measured with every group element applied exactly
+(`scripts/analyse_equivariance.py`), the untied λ predicts the network's invariance within 0.09 / 0.12 (r 0.999 /
+0.92); tied at α = 0.1 it understates it (ScanObjectNN: e 0.18 against f 0.75), unlike the escnn layers
+(section 24), where tying improved λ's calibration. Run one Platonic experiment per GPU (two per A100: ~3.5×
+slower each).
+
 ## 24. Tied symmetry breaking: the likelihood as the only gate (2026-10-27, branch `escnn_tied`)
 
 **The problem.** A learnt layer's kernel is linear in the likelihood's normalised Fourier coefficients
