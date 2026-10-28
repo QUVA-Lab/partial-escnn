@@ -12,7 +12,7 @@ from escnn.nn.modules.basismanager import BasisManager
 from escnn.nn.modules.basismanager import BlocksBasisExpansion
 
 from .basissampler_blocks import BlocksBasisSampler
-from .tied_breaking import tied
+from .tied_breaking import GramSpec, tied
 
 from typing import Callable, Union, Tuple, List
 
@@ -344,7 +344,8 @@ class _RdConv(EquivariantModule, ABC):
         elif isinstance(self.basisexpansion, BlocksBasisSampler):
             self.grid = self.grid.type(self.weights.dtype).to(self.weights.device)
             # tied_breaking.tied: unchanged unless tied_breaking.TIED_BREAKING is set
-            _filter = tied(self, lambda: self.basisexpansion(self.weights, self.grid)).permute(1, 2, 0)
+            _filter = tied(self, lambda: self.basisexpansion(self.weights, self.grid),
+                           GramSpec(self.basisexpansion, lambda b: b(self.grid), self.weights)).permute(1, 2, 0)
 
             _filter = _filter.reshape(
                 _filter.shape[0], _filter.shape[1], *(self.kernel_size,) * self.d

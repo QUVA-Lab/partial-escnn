@@ -12,7 +12,7 @@ from escnn.nn.modules.equivariant_module import EquivariantModule
 from torch.nn import Parameter
 
 from ..basissampler_blocks import BlocksBasisSampler
-from ..tied_breaking import tied
+from ..tied_breaking import GramSpec, tied
 from ..rd_convolution import _RdConv
 from .factorised import factorised_messages
 
@@ -186,6 +186,10 @@ class _RdPointConv(MessagePassing, EquivariantModule, ABC):
             return None
         return self.bias_expansion @ self.bias
 
+    def _gram_spec(self) -> GramSpec:
+        """The blocks of the probe filter, for tied_breaking's Gram implementation."""
+        return GramSpec(self.basissampler, lambda b: b.sample_probe(), self.weights)
+
     def expand_probe_filter(self) -> torch.Tensor:
         """The filter on the harmonic probe, ``(H', out, in)``: the filter at offsets ``P``
         is ``einsum("ph,hoi->poi", basissampler.compute_harmonics(P), probe_filter)``.
@@ -194,7 +198,7 @@ class _RdPointConv(MessagePassing, EquivariantModule, ABC):
         if not self.training and cached is not None:
             return cached
         # tied_breaking.tied: unchanged unless tied_breaking.TIED_BREAKING is set (or for fixed layers)
-        return tied(self, lambda: self.basissampler.expand_on_probe(self.weights))
+        return tied(self, lambda: self.basissampler.expand_on_probe(self.weights), self._gram_spec())
 
     def expand_filter(self, points: torch.Tensor) -> torch.Tensor:
         """Expand the filter in terms of :attr:`weights` and sample it on ``points``
@@ -270,7 +274,7 @@ class _RdPointConv(MessagePassing, EquivariantModule, ABC):
             else:
                 self.expanded_bias = None
             with torch.no_grad():
-                self._cached_probe_filter = tied(self, lambda: self.basissampler.expand_on_probe(self.weights))
+                self._cached_probe_filter = tied(self, lambda: self.basissampler.expand_on_probe(self.weights), self._gram_spec())
         return super(_RdPointConv, self).train(mode)
 
     def evaluate_output_shape(self, input_shape: Tuple) -> Tuple:

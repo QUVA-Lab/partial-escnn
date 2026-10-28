@@ -6,13 +6,15 @@
 Learnt networks with the recommended recipe (square, positive-definite, L 2 / L_out 4), bf16 training steps
 (forward, backward, Adam), median over ``--steps`` after 3 warm-up steps, peak memory; tying needs 2 + P
 expansions of each layer's kernel per step instead of 1 (P = TIED_PROBES), or 2 with ``TIED_BATCHED`` (the
-equivariant part and the probes in one vmapped expansion; settings marked "b"):
+equivariant part and the probes in one vmapped expansion; settings marked "b"), or one expansion at rescaled
+coefficients with the norms from constant Gram matrices (``TIED_METHOD = "gram"``; settings marked "g"):
 
 * point conv: SteerablePointNet O(3), 4 channels, 32 clouds x 1024 points (R3PointConv)
 * point attention: the same with attention layers
 * grid conv 2D: SteerableGridNet O(2), 8 channels, 56^2, batch 128 (R2Conv)
 * grid conv 3D: SteerableGridNet O(3), 8 channels, 28^3, batch 8 (R3Conv)
 * ViT: SteerableViT O(2), 16 fields, depth 6, 128^2, batch 64 (escnn2.Linear and R2Conv)
+* CNN3D (MedMNIST3D): SteerableCNN3D O(3) as medical_mnist2d.py builds it for MedMNIST3D, 28^3, batch 32
 """
 
 import argparse
@@ -76,8 +78,22 @@ def vit():
     return make, data
 
 
+def cnn3d():
+    def make():
+        from escnn import nn as enn
+        from networks.networks_cnn import SteerableCNN3D
+        return SteerableCNN3D.from_group("O3", mnist_type="single", n_classes=11, n_channels=1, learn_eq=True,
+                                         normalise_basis=True, one_eq=False, channels=1, iteration=it(), L_in=2,
+                                         L_out=4, activation=enn.GatedNonLinearityUniform, invariant=True)
+
+    def data():
+        g = torch.Generator().manual_seed(0)
+        return (torch.randn(32, 1, 28, 28, 28, generator=g).to(DEV),), {}, torch.randint(0, 11, (32,), generator=g).to(DEV)
+    return make, data
+
+
 MODELS = {"point conv": point("conv"), "point attention": point("attention"), "grid conv 2D": grid(2),
-          "grid conv 3D": grid(3), "ViT": vit()}
+          "grid conv 3D": grid(3), "ViT": vit(), "CNN3D (MedMNIST3D)": cnn3d()}
 
 
 def measure(make, data, steps):
@@ -96,10 +112,12 @@ def measure(make, data, steps):
         loss.backward()
         opt.step()
         torch.cuda.synchronize()
+        if i == 0:
+            first = time.perf_counter() - t0
         if i >= 3:
             times.append(time.perf_counter() - t0)
     times.sort()
-    out = 1e3 * times[len(times) // 2], torch.cuda.max_memory_allocated() / 2**30
+    out = 1e3 * times[len(times) // 2], torch.cuda.max_memory_allocated() / 2**30, first
     del model, opt
     torch.cuda.empty_cache()
     return out
@@ -109,24 +127,28 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--alphas", default="none,0.1,0.5")
-    ap.add_argument("--batched", default="both", choices=["on", "off", "both"],
-                    help="tied_breaking.TIED_BATCHED for the tied settings (both: each tied alpha twice)")
+    ap.add_argument("--methods", default="probes,batched,gram",
+                    help="tied settings per alpha: probes (one by one), batched (TIED_BATCHED, 'b'), gram ('g')")
+    ap.add_argument("--models", default=None, help="comma-separated substrings of the model names")
     a = ap.parse_args()
-    modes = {"on": [True], "off": [False], "both": [False, True]}[a.batched]
-    settings = [("none", None)] + [(f"{al}{'b' if bt else ''}", (float(al), bt)) for al in a.alphas.split(",")
-                                   if al != "none" for bt in modes]
+    modes = {"probes": ("", "probes", False), "batched": ("b", "probes", True), "gram": ("g", "gram", True)}
+    settings = [("none", None)] + [(f"{al}{modes[m][0]}", (float(al),) + modes[m][1:]) for al in a.alphas.split(",")
+                                   if al != "none" for m in a.methods.split(",")]
     for name, (make, data) in MODELS.items():
+        if a.models and not any(x.lower() in name.lower() for x in a.models.split(",")):
+            continue
         base = None
         for alpha, cfg in settings:
             tb.TIED_BREAKING = None if cfg is None else cfg[0]
-            tb.TIED_BATCHED = True if cfg is None else cfg[1]
+            tb.TIED_METHOD = "gram" if cfg is None else cfg[1]
+            tb.TIED_BATCHED = True if cfg is None else cfg[2]
             try:
-                ms, mem = measure(make, data, a.steps)
+                ms, mem, first = measure(make, data, a.steps)
             except torch.OutOfMemoryError:
-                print(f"{name:16s} tied={alpha:5s}: out of memory", flush=True)
+                print(f"{name:18s} tied={alpha:5s}: out of memory", flush=True)
                 torch.cuda.empty_cache()
                 continue
             base = ms if alpha == "none" else base
             rel = f" (x{ms / base:.2f})" if base and alpha != "none" else ""
-            print(f"{name:16s} tied={alpha:5s}: {ms:7.1f} ms/step{rel}, peak {mem:5.2f} GiB", flush=True)
+            print(f"{name:18s} tied={alpha:5s}: {ms:7.1f} ms/step{rel}, peak {mem:5.2f} GiB, first step {first:5.1f} s", flush=True)
     tb.TIED_BREAKING = None

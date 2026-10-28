@@ -20,6 +20,9 @@ basis maps on and off:
 8. a layer whose weights are all zero (e.g. a zero-initialised position kernel) has finite gradients when tied
 9. batched expansions (TIED_BATCHED: one torch.func.vmap'ed expansion for the equivariant part and the probes)
    give the same tied kernel and gradients as one-by-one expansions, without falling back to the loop
+10. the Gram implementation (TIED_METHOD = "gram", one expansion) equals the exact reference
+   K_0 + alpha ||K_0|| A_w lambda_perp / n(w) with n(w)^2 = ||A_w||_F^2 / F_perp summed over every unit vector
+   (kernel and gradients); reports the 4-probe estimate's error in n(w)
 """
 
 import sys
@@ -124,6 +127,33 @@ def breaking_only_weights(m, raw):
     return out
 
 
+def exact_reference(m, raw, alpha):
+    """The tied kernel with the exact n(w): every non-trivial unit coefficient vector instead of the probes."""
+    maps = tb._maps(m)
+    for im in maps:
+        im.get_fourier_transforms([])
+    batch, n_perp = [], 0
+    for im in maps:
+        f = im.fts_out
+        mask = tb._trivial_mask(im, f)
+        units = torch.eye(f.numel(), dtype=f.dtype, device=f.device)[mask == 0]
+        n_perp += units.shape[0]
+        batch.append((f, mask, units))
+    total = sum(u.shape[0] for _, _, u in batch)
+    rows, off = [], 0
+    for f, mask, units in batch:
+        # rows: trivial part, non-trivial part, then the unit vectors of every map (zeros for the other maps)
+        U = torch.zeros(total, f.numel(), dtype=f.dtype, device=f.device)
+        U[off:off + units.shape[0]] = units
+        off += units.shape[0]
+        rows.append(torch.cat([torch.stack([(f * mask).detach(), f * (1 - mask)]), U]))
+    Ks = tb._evaluate_many(raw(m), maps, rows).float()
+    K0, brk, KU = Ks[0], Ks[1], Ks[2:]
+    n2 = KU.square().flatten(1).sum(1).sum() / n_perp
+    out = K0 + alpha * (K0.square().sum() + tb._EPS).sqrt() * brk / (n2 + tb._EPS).sqrt()
+    return out, float(n2.sqrt())
+
+
 def run(fused):
     bss.FUSE_LEARNABLE_BASIS = fused
     print(f"=== fused basis maps {'on' if fused else 'off'}")
@@ -195,6 +225,28 @@ def run(fused):
               f"kernel {dK:.1e}, weights {dw:.1e}, lambda {dl:.1e}{', FELL BACK' if res[1][3] else ''}")
         tb.TIED_BATCHED = True
         tb_save = tb.TIED_BREAKING
+        R = torch.randn(kernel(m).shape, generator=torch.Generator().manual_seed(3))
+        grads = []
+        for ref in (True, False):
+            m.zero_grad()
+            if ref:
+                K_ref, n_exact = exact_reference(m, raw, tb.TIED_BREAKING)
+                K_ref = K_ref if isinstance(m, R3PointConv) else K_ref.permute(1, 2, 0).reshape(R.shape)
+                K = K_ref
+            else:
+                K = kernel(m)
+            (K.float() * R).sum().backward()
+            grads.append((K.detach().clone(), m.weights.grad.clone(), maps_of(m)[0]._leaf().grad.clone()))
+        dK = float((grads[1][0] - grads[0][0]).norm() / grads[0][0].norm())
+        dw = float((grads[1][1] - grads[0][1]).norm() / grads[0][1].norm())
+        dl = float((grads[1][2] - grads[0][2]).norm() / grads[0][2].norm().clamp_min(1e-12))
+        with torch.no_grad():
+            maps = tb._maps(m)
+            probes = tb._probes(m, maps, tb.TIED_PROBES)
+            KP = tb._evaluate_many(raw(m), maps, [torch.stack([z[i] for z in probes]) for i in range(len(maps))])
+            n_probe = float(KP.float().square().flatten(1).sum(1).mean().sqrt())
+        check(dK < 1e-5 and dw < 1e-4 and dl < 1e-4, "10. gram = exact reference (kernel, grads)",
+              f"kernel {dK:.1e}, weights {dw:.1e}, lambda {dl:.1e}; 4-probe n(w) off by {n_probe / n_exact - 1:+.1%}")
         K_train = kernel(m).detach().clone()
         m.eval()
         K_eval = (m.expand_probe_filter() if isinstance(m, R3PointConv)

@@ -33,7 +33,7 @@ from .factorised import _csr, edge_messages
 from .r2_point_convolution import R2PointConv
 from .r3_point_convolution import R3PointConv
 from .rd_point_convolution import _RdPointConv
-from ..tied_breaking import tied
+from ..tied_breaking import GramSpec, tied
 
 __all__ = ["PointAttention", "R2PointAttention", "R3PointAttention", "DepthwisePointKernel", "point_type"]
 
@@ -75,7 +75,7 @@ class DepthwisePointKernel(torch.nn.Module):
     def filters(self) -> torch.Tensor:
         """``(fields, H', d, d)`` filters on the harmonic probe (tied when
         ``escnn2.tied_breaking.TIED_BREAKING`` is set: one tie over all fields' kernels)."""
-        return tied(self, self._filters_raw)
+        return tied(self, self._filters_raw, GramSpec(self.template.basissampler, lambda b: b.sample_probe(), self.weights))
 
     def _filters_raw(self) -> torch.Tensor:
         """The template's single block basis on the probe (``(H', d, d, K)``), sampled once and

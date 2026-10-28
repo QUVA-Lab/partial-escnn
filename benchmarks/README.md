@@ -2506,6 +2506,8 @@ Cost (A100, bf16 training steps, `bench_tied.py`; tied α = 0.1):
 
 Memory +0.2–0.6 GB with batching.
 
+Superseded by the Gram tie (section 25): one expansion per step, MedMNIST3D ×3.94 → ×1.06.
+
 **Two bugs found by the first runs** (both fixed, both tested):
 1. `_RdPointConv.train(False)` cached its probe filter by calling the expansion directly, bypassing the tying, so
    evaluation ran untied filters for networks trained tied: test accuracy collapsed after the warm-up (ModelNet10-z
@@ -2536,3 +2538,82 @@ fractions of 0.85–0.90, so α ∈ {0.1, 0.5} were compared.
 - On tilt, tied λ prefers rotations about z more strongly (gap_e 0.51 against 0.22), the task's symmetry.
 - ModelNet10-z, where λ was already calibrated, barely changes.
 - Two seeds: moderate evidence. Recommended setting so far: `--tied_breaking 0.1` when λ is to be read.
+
+## 25. Tied breaking in one expansion: the Gram tie (2026-10-28, branch `tied_gram`)
+
+**Why.** The tie of section 24 evaluates the layer's expansion `2 + P = 6` times per step (equivariant part,
+breaking, four probes for `n(w)`), batched with `torch.func.vmap`. On heavy 3D layers this is expensive: the
+MedMNIST3D network (`SteerableCNN3D` O(3), 28³, batch 32) ran at ×3.94 the untied step time with 35.8 GiB peak
+memory, because the vmapped batch of six kernels ran out of memory and fell back to one expansion at a time
+(tied MedMNIST3D runs needed one run per GPU).
+
+**Idea.** The kernel is linear and homogeneous in `fts_out`, so the tied kernel is the ordinary expansion at
+rescaled coefficients:
+
+`K₀ + s A_w λ̂_⊥ = K(λ̂_triv + s λ̂_⊥)`, with `s = α ‖K₀‖ / n(w)`:
+
+one expansion, as untied. No subtraction `K − K₀`, so the rounding problem section 24 avoids does not return.
+The scalar `s` needs `‖K₀‖` and `n(w)`, and both are quadratic forms in the weights with matrices that are
+constant after construction. The irrep-pair blocks of a `BlocksBasisSampler` fill disjoint parts of the kernel,
+and the fields of one irrep pair share one basis (`k` elements), so per block
+
+- `‖K₀‖² = Σ_{t,t'} λ̂_t λ̂_t' Σ_n c_nᵀ G⁰_{tt'} c_n` (`t` the trivial coefficients, `c_n` the weights of one
+  field pair, `G⁰_{tt'} = B_tᵀ B_t'`),
+- `n(w)² = Σ_n c_nᵀ G^⊥ c_n / F_⊥`, `G^⊥ = Σ_{f ⊥} B_fᵀ B_f`,
+
+with `B_f` the block's basis sampled at the unit coefficient vector `e_f` (the layer's own sampling: the grid,
+the point `Linear` uses, or the harmonic probe of the point convolutions). `n(w)` is now exact: the
+expectation of section 24's probe estimate, `‖A_w‖_F / √F_⊥`.
+
+**Implementation** (`escnn2/tied_breaking.py`, `TIED_METHOD = "gram"`, the default; `"probes"` is section 24's,
+kept for A/B and used for layers without block structure). The hooks pass a `GramSpec(sampler, block_basis,
+weights)`: `_RdConv`, `Linear`, `_RdPointConv` (probe filter and its eval cache) and `DepthwisePointKernel`
+(weights `(fields, dim)`, one tie over all fields as before).
+
+- The Gram matrices are measured once per layer (first tied step) and cached on the module (a plain attribute,
+  not in the state dict). Each unit vector is sampled under `vmap` in chunks of at most `GRAM_CHUNK_BYTES =
+  256 MiB`; a unit vector reaches only the basis elements whose tensor product contains its irrep (none beyond
+  the bandlimit, since `fts_out` runs to `L_out`), so only the Gram matrix of the non-zero columns is
+  accumulated. First version: chunks of 16 unit vectors in float64 needed 53 GB for one MedMNIST3D layer (one
+  block, `k` = 7664, `o·i` = 432, 125 grid points: 1.6 GB per unit vector); then a 2 GiB budget left a one-off
+  9–10 GiB peak.
+- Per step, the blocks are grouped by basis size `k` and each group's quadratic forms are one gathered `einsum`
+  (padding indices point at an appended zero). Per-block einsums made it launch-bound: the first version was
+  slower than the batched probes on every network (point conv ×1.37 against ×1.21).
+- The masks and trivial indices are cached per module as device tensors (the first version indexed with a
+  boolean mask, a device-to-host sync per layer per step).
+
+**Tests.** `test_tied_breaking.py` with the Gram tie as default: all checks pass, fused maps on and off. New
+check 10: the Gram tie equals the exact reference `K₀ + α ‖K₀‖ A_w λ̂_⊥ / n(w)` with `n(w)²` summed over every
+non-trivial unit vector, to 1–2e-7 in the kernel and the gradients to the weights and λ (R2Conv O(2) / SO(2),
+R3Conv O(3), Linear O(3), R3PointConv O(3)). It also shows how far the 4-probe estimate of section 24 was off:
+−0.3 % to −21 % in `n(w)` (worst on R2Conv O(2): −21 % and −16 %), so in those layers section 24's tie
+scaled the breaking up to ~27 % more than α intends (`s` ∝ 1/`n(w)`). `test_tied_models.py` (all 12 report networks, GPU): all pass,
+including check 2 on the point Equiformer (34 tied layers, 9 without a breaking part).
+
+**Cost** (A100 40 GB, bf16 training steps, `bench_tied.py --methods batched,gram`; tied α = 0.1; "first step"
+includes measuring the Gram matrices):
+
+| | untied | probes, batched (section 24) | Gram |
+|---|---|---|---|
+| point conv (32 × 1024 points) | 38.5 ms, 0.6 GiB | ×1.20, 1.0 GiB | ×1.18, 2.0 GiB |
+| point attention | 67.7 ms, 1.9 GiB | ×1.28, 2.7 GiB | ×1.24 |
+| grid conv 2D (56², batch 128) | 22.1 ms, 1.2 GiB | ×1.25, 1.3 GiB | ×1.25, 1.3 GiB |
+| grid conv 3D (28³, batch 8) | 29.4 ms, 0.8 GiB | ×1.25, 1.9 GiB | ×1.19, 2.0 GiB |
+| ViT (128², batch 64) | 110.6 ms, 2.3 GiB | ×1.63, 2.3 GiB | ×1.63, 2.4 GiB |
+| **MedMNIST3D** (`SteerableCNN3D`, 28³, batch 32) | 132 ms, 10.5 GiB | **×3.94, 35.8 GiB** | **×1.06, 11.6 GiB**; first step 27 s |
+
+(point attention with the Gram tie was measured at the 2 GiB budget; its peak there included the measurement.)
+
+- On heavy layers the tie is now almost free: MedMNIST3D ×3.94 → ×1.06 and a third of the memory.
+- On the small benchmark networks it is as fast as the batched probes, not faster. They are launch-bound
+  (profile of grid conv 2D: about 12 ms GPU against 27 ms CPU per untied step); the remaining ×1.2 is the tie's
+  own small elementwise ops (quadratic forms, `s`, the rescaled coefficient vectors) and their backward, not the
+  expansion. These are a pure tensor function of (weights, Grams, `fts_out`, masks), so `torch.compile` could
+  fuse them (not done).
+- Memory: the stored Gram matrices (up to ~1500² per irrep-pair block in the point convolutions) add 1–1.4 GiB
+  on the small networks.
+
+**Consequence for the runs.** Runs with `--tied_breaking` from before this change (the `tb_*` runs of section
+24 and the `td_*` / `tdB_*` reruns of the report experiments) used the probe estimate of `n(w)`; their α is
+effectively up to ~27 % larger in layers where the estimate was low. `TIED_METHOD = "probes"` reproduces them.
