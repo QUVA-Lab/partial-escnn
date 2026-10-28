@@ -2454,7 +2454,9 @@ learnt λ is the most accurate model on CIFAR-10 (D4: 0.928 against plain 0.903 
 ScanObjectNN (octahedral: 0.845 against 0.801–0.832). Measured with every group element applied exactly
 (`scripts/analyse_equivariance.py`), the untied λ predicts the network's invariance within 0.09 / 0.12 (r 0.999 /
 0.92); tied at α = 0.1 it understates it (ScanObjectNN: e 0.18 against f 0.75), unlike the escnn layers
-(section 24), where tying improved λ's calibration. Run one Platonic experiment per GPU (two per A100: ~3.5×
+(section 24), where tying improved λ's calibration. Tied at α = 0.5 λ matches the CIFAR-10 network best of all
+variants (mean |e − f| 0.025, r 0.995, accuracy 0.927) but still understates ScanObjectNN's invariance (e 0.23
+against f 0.63, the two seeds disagree; accuracy 0.841). Run one Platonic experiment per GPU (two per A100: ~3.5×
 slower each).
 
 ## 24. Tied symmetry breaking: the likelihood as the only gate (2026-10-27, branch `escnn_tied`)
@@ -2545,7 +2547,47 @@ fractions of 0.85–0.90, so α ∈ {0.1, 0.5} were compared.
   keeps 0.75 (ratio 3.6).
 - On tilt, tied λ prefers rotations about z more strongly (gap_e 0.51 against 0.22), the task's symmetry.
 - ModelNet10-z, where λ was already calibrated, barely changes.
-- Two seeds: moderate evidence. Recommended setting so far: `--tied_breaking 0.1` when λ is to be read.
+- Two seeds: moderate evidence (see the full comparison below).
+
+**Tied against untied on every experiment of the reports** (2026-10-28; 86 runs, lists `analysis/lists/tied_B/`,
+prefixes `td_` = a report experiment with `--tied_breaking 0.1` added, `tdB_` = same-batch untied / tied pairs for
+ModelNet10/40 aligned / z / SO(3)-augmented, orient, ShapeNet and QM9 with the recipe; the 12 that timed out reran from
+`retry_timeout/`). They used the four-probe tie, and the calibration yardstick evaluated them with it
+(`TIED_METHOD=probes` in the environment, read by `analysis/full_runs/functional.py`; the saved configs do not record
+the tie's implementation). Calibration jobs 28655648 / 28655649, `analysis/cal/td*.json`; ShapeNet is not covered by
+the yardstick (the segmentation network has no `n_clouds`) and QM9 has no predictive distribution.
+
+| | untied | tied α = 0.1 |
+|---|---|---|
+| ModelNet10 aligned / z (recipe, 3 seeds) | 0.914 / 0.881 | 0.903 / 0.874 |
+| ModelNet10 SO(3)-augmented | 0.770 | 0.759 |
+| ModelNet40 aligned / z / augmented (1 seed) | 0.874 / 0.843 / 0.659 | 0.817 / 0.835 / 0.643 |
+| ShapeNet mIoU / QM9 MAE meV (1–2 seeds) | 0.717 / 190 | 0.696 / 217 |
+| MedMNIST3D CNN, mean of 6 | 0.791 | 0.781 (−4.0 to +1.3) |
+| Double MNIST SteerableCNN 90° / rotated | 0.908 / 0.882 | 0.890 / 0.863 |
+| Double MNIST grid conv / attention, 90° | 0.373 / 0.644 | 0.304 / 0.572 |
+| ViT Galaxy10-M / Imagenette-M | 0.764 / 0.793 | 0.795 / 0.781 |
+| orient, tilt, chiral (point attention / Equiformer), MedMNIST2D, grid MedMNIST3D, ViT-S | — | within ±1.5 points |
+
+Point tasks: final epoch in the training orientation; other scripts: their stored best test accuracy (ViT: test at
+best validation).
+
+Calibration, tied / untied: SO(3)-augmented ModelNet10 / 40 |e − f| 0.03 / 0.43 and 0.03 / 0.70 (mean e 0.96–0.97
+against 0.19–0.48, network f 0.90–1.00); ModelNet40-z r(e, f) 0.71 / 0.36, z gap of λ 0.33 / 0.00; point attention on
+chiral r(e, f) 0.39 / 0.00, r(e, g) 0.39 / 0.00, on tilt r(e, f) 0.54 / 0.31; aligned ModelNet10 |e − f| 0.21 / 0.16 and
+aligned ModelNet40 0.33 / 0.22 (tied overstates the breaking, ratio 1.2–1.6); orient mean e 0.41 / 0.93 against f 0.56;
+Equiformer unchanged. Breaking fraction on augmented data 0.002–0.004 tied against 0.45–0.94 untied. Cost (same-batch
+pairs): +0–10 % step time, +15–40 % memory; MedMNIST3D 31–36 GB against 10 GB (probe tie; the Gram tie removes this).
+
+- Accuracy is not free: about −1 point on average, −2 to −10 on Double MNIST, −5.7 on aligned ModelNet40 and +27 meV
+  on QM9 (single seeds); Galaxy10-M +3.
+- Tying removes the unneeded breaking on rotation-augmented data, the clearest effect: λ stays near uniform as the
+  invariant network does. It also makes λ pick up the z preference on ModelNet40-z and the task's pattern with point
+  attention on chiral and tilt.
+- Where the network breaks a lot (aligned ModelNet, orient), tied λ overstates the breaking.
+- Recommended: `--tied_breaking 0.1` when λ is to be read on rotation-augmented or partly symmetric data, at about 1 point
+  of accuracy; untied for the 2D grid networks or when accuracy matters most. The best α is open (Platonic: α = 0.5
+  calibrated better than 0.1 on CIFAR-10, section 21).
 
 ## 25. Tied breaking in one expansion: the Gram tie (2026-10-28, branch `tied_gram`)
 
