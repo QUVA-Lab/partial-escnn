@@ -43,9 +43,11 @@ def point_type(t: FieldType) -> FieldType:
     :class:`escnn2.linear.Linear` expects), for pointwise steerable linear maps."""
     from escnn.gspaces import no_base_space
     key = id(t.gspace)
-    if key not in _POINT_GSPACES:
-        _POINT_GSPACES[key] = no_base_space(t.gspace.fibergroup)
-    return FieldType(_POINT_GSPACES[key], t.representations)
+    # the entry keeps its gspace alive and is checked against it: an id alone can be reused by a
+    # later gspace (of another group) once the first one is garbage-collected
+    if key not in _POINT_GSPACES or _POINT_GSPACES[key][0] is not t.gspace:
+        _POINT_GSPACES[key] = (t.gspace, no_base_space(t.gspace.fibergroup))
+    return FieldType(_POINT_GSPACES[key][1], t.representations)
 
 
 _POINT_GSPACES = {}
