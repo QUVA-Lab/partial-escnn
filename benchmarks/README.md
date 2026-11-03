@@ -427,7 +427,8 @@ validation rejects a wrong matrix, nothing in `state_dict`, timing).
 
 ## 4. Correctness
 
-No pytest in the venv, so these are plain scripts returning exit codes.
+Plain scripts returning exit codes, with verbose output. The same checks run under pytest in `tests/` (one
+module per script; `pytest -n 12` from the repo root, see CLAUDE.md).
 
 ```bash
 cd benchmarks

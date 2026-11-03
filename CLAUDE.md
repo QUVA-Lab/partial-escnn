@@ -32,7 +32,17 @@ $VENV vector_mlp.py ...      # MLP (Linear layer) experiments
 
 All training scripts log to **wandb**; pass `-m disabled` (`--mode_wandb`) for local runs, `offline` on compute nodes without network. `run_experiments.py` / `double_mnist_script.py` just shell out to these scripts line-by-line from `hparams*.txt` sweep files (**not checked in** — you must create them).
 
-**There is no pytest suite.** The `*test*.py` files under `experiments/` are ad-hoc scripts:
+**Tests: `tests/` is the pytest suite** (pytest and pytest-xdist are installed in the venv). Run from the repo root:
+
+```bash
+$VENV -m pytest -n 12                  # everything; CUDA-only tests skip on a CPU node (~20 min on 12 rome cores)
+$VENV -m pytest -m "not slow" -n 12    # the quick part
+sbatch experiments/slurm/pytest_gpu.sh # on one A100 (~32 min): the CUDA tests, and the device-generic ones on the GPU
+```
+
+It ports every `benchmarks/test_*.py` script (same checks and thresholds except where a comment in the test says why; one test module per script, same name) and adds `test_irreps_map.py`, `test_layers.py`, `test_training_wiring.py`. The scripts stay as verbose CLI tools (README section 4; `test_numerics.py --save` writes the goldens the suite compares against); `benchmarks/conftest.py` keeps pytest from collecting them. `tests/conftest.py` isolates the process-global state: take layer ids from the `lid` fixture and network iterations from `iteration` (or `_helpers.new_layer_id` / `new_iteration` in module-scoped fixtures), never literals; every module switch (`LIKELIHOOD`, `SUBGROUP`, `FUSE_*`, `TIED_BREAKING`, ...) is reset to its default around each test, so tests can set them freely; TF32 is switched off and escnn's shared basis cache (`_stored_filters`) emptied before every test. Markers: `cuda` (skipped without a GPU), `slow` (> ~1 min on a CPU). Device-generic tests take the `device` fixture (CUDA when available).
+
+The `*test*.py` files under `experiments/` are ad-hoc scripts:
 
 ```bash
 cd experiments
